@@ -93,7 +93,28 @@ COR_LIVE_OFF = "dim #00ff9f"
 COR_NEUTRO = "grey58"
 COR_APAGADO = "grey42"
 
-NIVEIS_SPARK = "▁▂▃▄▅▆▇█"
+# ASCII de propósito, não Unicode "block element" (U+2580-259F: █▓▒░▁-▇).
+# Achado ao vivo (25/08/2026, print do Lucas): nessa faixa específica de
+# glifo, a fonte do terminal do usuário desenha 2 células de largura, mas o
+# rich (e o próprio terminal, no avanço do cursor) conta 1 — a run de vários
+# desses caracteres em sequência (sparkline/gauge/barra) desalinha e "borra"
+# linhas adjacentes; quanto mais caracteres na sequência, pior. Box-drawing
+# (┌│─), os glifos gigantes de dígito e ▰▱ do heartbeat usam faixas Unicode
+# DIFERENTES e renderizaram limpos no mesmo print — o problema é só esta
+# faixa. ASCII puro (largura 1 garantida em qualquer fonte/terminal) resolve
+# na raiz, sem precisar adivinhar a fonte de quem está rodando.
+# Ramp de BRAILLE (U+2800-28FF) — 3ª tentativa (25/08/2026, achado no 3º
+# print do Lucas: dígitos coloridos ainda lêem como "números", não como
+# barra/gráfico). Cada caractere braille é uma matriz de pontos 2x4; a rampa
+# abaixo acende os pontos de BAIXO PRA CIMA (as duas colunas, linha a linha)
+# — visualmente é uma barrinha vertical de verdade, a mesma técnica que
+# ferramentas reais de gráfico em terminal usam (ex.: cava, cli-visualizer).
+# Faixa Unicode DIFERENTE da que quebrou (U+2580-259F "Block Elements") — e,
+# ao contrário daquela, braille tem `east_asian_width` "Narrow" confirmado
+# (nunca "Ambiguous"), e fontes raramente redefinem glifo de braille pra
+# largura dupla (não é uma faixa comumente usada como "ícone" por fontes
+# tipo Nerd Font, que é a explicação mais provável do bug original).
+NIVEIS_SPARK = "⡀⣀⣄⣤⣦⣶⣷⣿"
 
 # Eventos que entram no feed "RACE CONTROL", mesmo catálogo de monitor.py.
 EVENTOS_FEED = {
@@ -218,21 +239,26 @@ def _hora(ts_iso: str | None, local: bool = False) -> str:
 # Só usada na tela CHEIA, e só pra 1-2 números por painel — mais que isso vira
 # poluição, não "big number, small context".
 # ---------------------------------------------------------------------------
+# ASCII puro (`#`), não bloco Unicode — mesma razão de NIVEIS_SPARK. Este
+# glifo especificamente rendeu limpo no print que motivou o fix (fonte do
+# usuário aparentemente só distorce a faixa U+2580-259F em RUNS longas —
+# cada linha do dígito é curta e isolada), mas é a mesma classe de risco;
+# trocar por `#` custa zero e elimina a dependência de sorte de fonte.
 _DIGITOS = {
-    "0": [" ███ ", "█   █", "█   █", "█   █", " ███ "],
-    "1": ["  █  ", " ██  ", "  █  ", "  █  ", " ███ "],
-    "2": [" ███ ", "█   █", "   █ ", "  █  ", "█████"],
-    "3": [" ███ ", "█   █", "  ██ ", "█   █", " ███ "],
-    "4": ["█   █", "█   █", "█████", "    █", "    █"],
-    "5": ["█████", "█    ", "████ ", "    █", "████ "],
-    "6": [" ███ ", "█    ", "████ ", "█   █", " ███ "],
-    "7": ["█████", "    █", "   █ ", "  █  ", "  █  "],
-    "8": [" ███ ", "█   █", " ███ ", "█   █", " ███ "],
-    "9": [" ███ ", "█   █", " ████", "    █", " ███ "],
-    ".": ["   ", "   ", "   ", "   ", " █ "],
-    ",": ["   ", "   ", "   ", " █ ", "█  "],
-    "+": ["     ", "  █  ", "█████", "  █  ", "     "],
-    "-": ["     ", "     ", "█████", "     ", "     "],
+    "0": [" ### ", "#   #", "#   #", "#   #", " ### "],
+    "1": ["  #  ", " ##  ", "  #  ", "  #  ", " ### "],
+    "2": [" ### ", "#   #", "   # ", "  #  ", "#####"],
+    "3": [" ### ", "#   #", "  ## ", "#   #", " ### "],
+    "4": ["#   #", "#   #", "#####", "    #", "    #"],
+    "5": ["#####", "#    ", "#### ", "    #", "#### "],
+    "6": [" ### ", "#    ", "#### ", "#   #", " ### "],
+    "7": ["#####", "    #", "   # ", "  #  ", "  #  "],
+    "8": [" ### ", "#   #", " ### ", "#   #", " ### "],
+    "9": [" ### ", "#   #", " ####", "    #", " ### "],
+    ".": ["   ", "   ", "   ", "   ", " # "],
+    ",": ["   ", "   ", "   ", " # ", "#  "],
+    "+": ["     ", "  #  ", "#####", "  #  ", "     "],
+    "-": ["     ", "     ", "#####", "     ", "     "],
     " ": ["   ", "   ", "   ", "   ", "   "],
 }
 
@@ -272,9 +298,17 @@ def _sparkline(valores: list[float]) -> Text:
 
 
 def _gauge_stop_alvo(preco, stop, alvo, side: str, largura: int) -> Text:
-    """Barra STOP<-->ALVO com marcador `●` no preço atual. Cor pela DISTÂNCIA
-    até o perigo (perto do stop = vermelho), não pelo mercado nem pela posição
-    — é uma terceira grandeza (risco geométrico), tratada à parte de propósito."""
+    """Barra STOP<-->ALVO com marcador sólido (espaço em vídeo reverso) no
+    preço atual. Cor pela DISTÂNCIA até o perigo (perto do stop = vermelho),
+    não pelo mercado nem pela posição — é uma terceira grandeza (risco
+    geométrico), tratada à parte de propósito.
+
+    ASCII puro (`=`/`.`), não bloco Unicode — ver nota em NIVEIS_SPARK. `=`
+    no lugar de `#`: o `#` tem vãos internos no próprio glifo e lê como
+    treliça, não como barra sólida — achado no 2º print do Lucas (25/08/2026).
+    O marcador é um espaço em branco com estilo `reverse`: sem glifo nenhum
+    por baixo, o vídeo reverso pinta a CÉLULA inteira sólida — o bloco
+    colorido mais limpo possível, sem depender de nenhum caractere específico."""
     if preco is None or not stop or not alvo or stop == alvo:
         return Text("—" + " " * (largura - 1), style=COR_APAGADO)
     if side == "short":
@@ -286,21 +320,22 @@ def _gauge_stop_alvo(preco, stop, alvo, side: str, largura: int) -> Text:
     cor = COR_VERDE if frac >= 0.55 else (COR_AMARELO if frac >= 0.15 else COR_VERMELHO)
     t = Text()
     if pos > 0:
-        t.append("▓" * pos, style=cor)
-    t.append("●", style=f"{cor} reverse")
+        t.append("=" * pos, style=cor)
+    t.append(" ", style=f"{cor} reverse")
     resto = largura - pos - 1
     if resto > 0:
-        t.append("░" * resto, style="grey27")
+        t.append("." * resto, style="grey27")
     return t
 
 
 def _barra_exposicao(pct: float, largura: int = 20) -> Text:
+    """ASCII puro — ver nota em `_gauge_stop_alvo`/NIVEIS_SPARK."""
     pct_disp = max(0.0, min(1.0, pct))
     cheio = round(pct_disp * largura)
     cor = COR_VERMELHO if pct_disp >= 0.9 else (COR_AMARELO if pct_disp >= 0.6 else COR_VERDE)
     t = Text()
-    t.append("█" * cheio, style=cor)
-    t.append("░" * (largura - cheio), style="grey27")
+    t.append("=" * cheio, style=cor)
+    t.append("." * (largura - cheio), style="grey27")
     return t
 
 

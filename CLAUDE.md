@@ -59,6 +59,78 @@
 > divergem de propósito — pintar a sparkline de um short pela perspectiva da
 > posição faz a tela mentir pro olho treinado.
 >
+> ### Bug achado ao vivo em `monitor.py`: farol e cabeçalho liam fontes diferentes
+>
+> Print do Lucas: farol dizia **"○ PARADO"** ao mesmo tempo que o cabeçalho
+> dizia **"ligado há: 7min"** — as duas linhas se contradiziam porque cada
+> uma vinha de um cálculo diferente. O farol usava a idade do **último
+> evento de QUALQUER tipo** na trilha (`ultimo_evento_ts`); "ligado há"
+> usava só o último `engine_start` visto, **sem checar se um `engine_stop`
+> mais recente já tinha acontecido depois dele**. Um `engine_start` seguido
+> de `engine_stop` minutos depois (motor religado e desligado de novo)
+> deixava as duas linhas discordando. **Fix**: as duas passaram a derivar do
+> MESMO cálculo — `motor_ligado = start_ts and (not stop_ts or start_ts >
+> stop_ts)` — comparando o `engine_start` mais recente contra o
+> `engine_stop` mais recente, nunca a idade de um evento genérico. Farol
+> ganhou um 3º estado, **"○ CARREGANDO"** (cinza), pra quando é o PRÓPRIO
+> monitor que falhou lendo a exchange nesse ciclo — antes essa falha
+> degradava silenciosamente pra uma leitura de "PARADO" que não dizia nada
+> sobre o motor de verdade. Confirmado ao vivo checando `Get-CimInstance
+> Win32_Process` (zero processos Python) e o `mtime` de `logs/audit.jsonl`
+> (parado exatamente no último `engine_stop`) — o farol estava certo, o
+> cabeçalho é que mentia.
+>
+> ### Bug achado ao vivo em `monitor_pro.py`: fonte do terminal distorce bloco Unicode — 3 tentativas até acertar
+>
+> Prints do Lucas mostraram o TRACE (sparkline) e a régua `STOP ◄──► ALVO`
+> **borrados, misturando linhas adjacentes** — pior quanto mais caracteres
+> em sequência (barras maiores de BTC/BNB corrompiam, as menores de ETH/XRP
+> não). **Causa raiz**: os dois usavam caracteres da faixa Unicode "Block
+> Elements" (`█▓▒░▁▂▃▄▅▆▇`, U+2580-259F) — na fonte do terminal do Lucas,
+> essa faixa especificamente desenha 2 células de largura, mas o `rich` (e o
+> avanço do cursor do próprio terminal) conta 1. Uma sequência de vários
+> desses caracteres acumula esse erro até desalinhar e sangrar pra linha de
+> baixo. As bordas dos painéis (`┌│─`, faixa Unicode diferente), os dígitos
+> gigantes de EQUITY/PNL (mesma faixa, mas cada linha é curta e isolada, sem
+> vizinho pra sangrar) e a barra de heartbeat (`▰▱`, faixa "Geometric
+> Shapes") renderizaram limpos no mesmo print — confirma que o problema era
+> só essa faixa específica, não largura Unicode em geral (letras acentuadas
+> em português também são `east_asian_width=Ambiguous` e nunca deram
+> problema).
+>
+> **3 tentativas até o Lucas confirmar "agora sim":**
+> 1. Trocar tudo por ASCII puro (`" .-=+*#@"` de rampa, `#`/`.`/`@` na barra)
+>    — resolveu a corrupção, mas o Lucas reportou que "não parece mais
+>    gráfico": pontuação misturada não tem ordem visual óbvia de "altura"
+>    pro olho, vira ruído.
+> 2. Trocar a rampa por DÍGITOS ascendentes (`"12345678"`, técnica clássica
+>    de "EKG em texto") — ainda lê como números coloridos, não como forma de
+>    gráfico.
+> 3. **Braille** (U+2800-28FF) — cada caractere é uma matriz de pontos 2×4;
+>    a rampa (`⡀⣀⣄⣤⣦⣶⣷⣿`) acende os pontos de baixo pra cima, criando uma
+>    barrinha vertical de verdade — a mesma técnica que ferramentas reais de
+>    gráfico em terminal usam (cava, cli-visualizer). Faixa Unicode
+>    DIFERENTE da que quebrou, `east_asian_width` **Narrow** confirmado
+>    (nunca Ambiguous, ao contrário de Block Elements), e fontes raramente
+>    redefinem glifo de braille pra largura dupla — não é faixa usada como
+>    "ícone" por fontes tipo Nerd Font, que é a explicação mais provável do
+>    bug original. **Confirmado pelo Lucas.**
+>
+> Barra `STOP ◄──► ALVO` e barra de exposição por símbolo ficaram em ASCII
+> puro (`=` preenchido, `.` vazio, marcador = espaço em vídeo reverso —
+> pinta a CÉLULA inteira sólida sem depender de nenhum glifo) — essas já
+> liam bem como barra de progresso, só o `#` foi trocado por `=` (o `#` tem
+> vãos no próprio glifo e lia como treliça, não como barra sólida). Os
+> dígitos gigantes de EQUITY/PNL também trocaram `█`→`#` por precaução, mesma
+> classe de risco, mesmo sem terem corrompido neste terminal específico —
+> não vale depender de sorte de fonte em qualquer outra máquina que rodar
+> isto. **Lição pra qualquer glifo novo neste arquivo**: antes de escolher
+> caractere Unicode pra desenho denso (barra/gráfico), checar
+> `unicodedata.east_asian_width()` E lembrar que isso não é garantia
+> suficiente sozinho — a fonte do usuário pode redefinir a largura de faixas
+> inteiras (Block Elements é a faixa de risco conhecida agora; qualquer
+> faixa nova é bet até alguém confirmar ao vivo).
+>
 > ### Pendência de documentação (não mexida aqui)
 >
 > A seção `## PRÓXIMA AÇÃO (ler antes de qualquer outra coisa)` deste arquivo
