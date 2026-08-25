@@ -139,7 +139,25 @@ class Engine:
         self._strategies[profile_name] = strat
         return strat
 
-    def _portfolio_state(self) -> PortfolioState:
+    @staticmethod
+    def _extract_open_symbols(positions: list[dict]) -> set[str]:
+        """Extrai o conjunto de símbolos de uma lista de posições (mesmo
+        shape que fetch_open_positions/fetch_spot_holdings devolvem).
+        Isolada em função própria (bug #3, 25/08/2026 — achado na revisão
+        adversarial do fix): antes, run_once() e _portfolio_state tinham
+        cada um a SUA PRÓPRIA cópia desta expressão — um erro de digitação
+        na cópia de run_once() (ex.: chave errada) produziria um conjunto
+        vazio, `_check_perp_exits` trataria toda posição real rastreada como
+        fechada no PRÓXIMO ciclo ao vivo, e NENHUM teste da suíte pegaria
+        isso (comprovado ao vivo pela revisão: mutar a chave nesse ponto não
+        derrubou nenhum teste, porque todo run_once() de teste alimenta
+        fetch_open_positions() com lista vazia ou nunca passa por ali). Com
+        uma única cópia, o teste que já cobre _portfolio_state cobre as duas
+        chamadas.
+        """
+        return {str(p.get("symbol")) for p in positions if p.get("symbol")}
+
+    def _portfolio_state(self, positions: list[dict] | None = None) -> PortfolioState:
         equity = self.client.fetch_balance_usdt()
         if self.market_type == "spot":
             # Spot não tem posições — tem saldo de moeda. O client devolve os
@@ -147,9 +165,16 @@ class Engine:
             # (exclusividade, limites, notional) não precisar de dois caminhos.
             symbols = [self._market_symbol(s) for s in self.cfg["trading"]["symbols"]]
             positions = self.client.fetch_spot_holdings(symbols)
-        else:
+        elif positions is None:
+            # `positions` (bug #3, 25/08/2026): run_once() pode passar um
+            # snapshot JÁ LIDO por _check_perp_exits neste mesmo ciclo —
+            # reusar evita uma 2ª chamada de rede E garante que a mesma
+            # fotografia da exchange decide fechamento E entrada nova. Sem
+            # `positions` explícito (chamada avulsa, como todo teste desta
+            # suíte já faz), o comportamento é IDÊNTICO ao de sempre: busca
+            # sozinho.
             positions = self.client.fetch_open_positions()
-        self._open_symbols = {str(p.get("symbol")) for p in positions if p.get("symbol")}
+        self._open_symbols = self._extract_open_symbols(positions)
 
         # 'Diário' de verdade: na virada do dia UTC, o marco zero do drawdown
         # diário é refeito. Antes, o marco ficava preso no equity do BOOT do
@@ -569,7 +594,7 @@ class Engine:
         # posição zera (medido em 20/08 — com a posição fechada, as gavetas de
         # ordem ficaram vazias sem ninguém cancelar nada).
 
-    def _check_perp_exits(self) -> None:
+    def _check_perp_exits(self, open_symbols: set[str] | None = None) -> set[str]:
         """A cada ciclo, reconcilia posições PERP rastreadas que sumiram da
         exchange (28/07/2026). Roda ANTES do kill switch (mesma filosofia do
         stop/_check_spot_exits — decisão #B: isto é limpeza/saída, nunca uma
@@ -577,14 +602,56 @@ class Engine:
         nada em `protections` pra perp (executor retorna antes de qualquer
         persistência em DRY_RUN) — guard aqui é defesa em profundidade, não
         estritamente necessária hoje, mesmo padrão paranoico do resto do
-        arquivo."""
+        arquivo.
+
+        `open_symbols` (bug #3, 25/08/2026): run_once() roda este método
+        ANTES de _portfolio_state() — que é quem normalmente atualiza
+        self._open_symbols — de propósito (nunca bloquear reconciliação de
+        fechamento/trailing por causa de um blip de leitura de equity). Sem
+        um snapshot FRESCO passado explicitamente, este método usava sempre
+        self._open_symbols do CICLO ANTERIOR: se uma posição fechasse de
+        verdade entre o fim do ciclo anterior e agora, ela ainda aparecia
+        'aberta' aqui e o fechamento nunca era reconciliado — daí, minutos
+        depois no MESMO ciclo, o loop de entradas via o símbolo como livre
+        (usando o snapshot fresco de _portfolio_state) e aprovava uma
+        entrada nova, cujo protection_state sobrescrevia o da posição
+        antiga ANTES dela jamais ser fechada na trilha (stop_id antigo
+        perdido pra sempre — nenhum trade_closed, PnL real nunca contado).
+        Passar `open_symbols` aqui usa a MESMA fotografia da exchange que
+        decidirá 'símbolo livre?' daqui a pouco, garantindo que qualquer
+        fechamento real seja reconciliado ANTES do símbolo poder reabrir
+        neste ciclo. Sem o argumento (toda chamada isolada desta suíte, e
+        qualquer falha da leitura antecipada em run_once), cai de volta em
+        self._open_symbols — comportamento idêntico ao de antes do fix.
+
+        Devolve o conjunto de símbolos com fechamento ADIADO nesta chamada
+        (protection_state preservado, ainda rastreados) — run_once() força
+        esses símbolos em `busy` (bug #3, 25/08/2026), senão a mesma classe
+        de corrida deste bug reaparece pelo caminho do adiamento (ver
+        comentário logo abaixo de `deferred = set()`)."""
         if self.market_type == "spot" or self.dry_run:
-            return
+            return set()
+        if open_symbols is None:
+            open_symbols = self._open_symbols
 
         protections = protection_state.load()
+        # Símbolos com fechamento ADIADO (bug #3, 25/08/2026 — achado na
+        # revisão adversarial do próprio fix): tpsl_still_pending/
+        # tpsl_check_failed preservam a proteção de propósito (nunca fabrica
+        # fechamento sob incerteza), mas isso sozinho NÃO impedia uma
+        # entrada nova no mesmo símbolo no MESMO ciclo — `busy`, em
+        # run_once(), vem de self._open_symbols (só reflete presença na
+        # exchange), nunca consultou protection_state nem soube que este
+        # método tinha acabado de adiar uma decisão. Sem isto, o símbolo
+        # reproduzia o bug #3 original por um caminho diferente: entrada
+        # nova aprovada enquanto a posição antiga segue rastreada mas
+        # "livre" pro risk_manager, sobrescrevendo a identidade dela. Devolvido
+        # pra run_once() forçar esses símbolos em `busy` independente do que
+        # o snapshot fresco da exchange diz.
+        deferred: set[str] = set()
 
         for symbol in list(protections):
-            if symbol in self._open_symbols:
+            if symbol in open_symbols:
                 continue
             # Reconfirmação (achado 22/08/2026, 1º trade real nesta exchange):
             # fetch_open_positions deixou de listar uma posição genuinamente
@@ -608,6 +675,7 @@ class Engine:
                             "adiando a reconciliação por precaução.", symbol, exc)
                 audit("perp_close_reconcile_deferred", symbol=symbol,
                       reason="tpsl_check_failed", error=str(exc))
+                deferred.add(symbol)
                 continue
             if tpsl_viva and tpsl_viva.get("status") == "pending":
                 log.info("Perp %s sumiu de _open_symbols mas a tpsl (%s) segue "
@@ -615,6 +683,7 @@ class Engine:
                          symbol, tpsl_viva.get("id"))
                 audit("perp_close_reconcile_deferred", symbol=symbol,
                       reason="tpsl_still_pending", tpsl_id=tpsl_viva.get("id"))
+                deferred.add(symbol)
                 continue
             try:
                 self._handle_perp_position_closed(symbol, protections[symbol])
@@ -635,7 +704,7 @@ class Engine:
         # já estava aberta quando este código foi escrito) ou perda do
         # arquivo de estado. Sem isto, o fechamento delas nunca seria
         # detectado pelo loop acima (nada rastreado pra reconciliar).
-        for symbol in list(self._open_symbols):
+        for symbol in list(open_symbols):
             if symbol in protections:
                 continue
             backfilled = protection_state.backfill_from_audit(symbol)
@@ -664,8 +733,25 @@ class Engine:
         # todo). Recarrega do disco: o backfill acima pode ter acabado de
         # escrever entradas novas que `protections` (lido no topo da função)
         # ainda não reflete.
+        # União com self._open_symbols (bug #3, 25/08/2026 — achado na
+        # revisão adversarial): ANTES deste fix, este loop sempre lia
+        # self._open_symbols do CICLO ANTERIOR (só _portfolio_state, chamado
+        # depois em run_once, o atualiza) — um lapso de 1 ciclo no fetch
+        # fresco (a mesma classe já medida ao vivo — bug #1/#2, posição
+        # genuína ausente por 1 ciclo) não afetava o trailing, porque a
+        # foto de ONTEM ainda a incluía. Usar SÓ `open_symbols` (o snapshot
+        # fresco) removeu essa insulação incidental: um símbolo rastreado e
+        # trailing=true que sumisse por 1 ciclo do fetch fresco deixaria de
+        # ter o stop movido nesse ciclo, mesmo com o preço favorável. A
+        # união restaura a cobertura (qualquer símbolo que QUALQUER uma das
+        # duas fotos considere aberto entra na checagem) sem reabrir o risco
+        # que motivou usar o snapshot fresco na reconciliação de FECHAMENTO
+        # acima — _update_perp_trailing_stop reconfirma via
+        # fetch_position_tpsl antes de mover qualquer coisa (linha abaixo),
+        # então incluir um símbolo já genuinamente fechado aqui só custa uma
+        # leitura extra, nunca move um stop indevido.
         fresh_protections = protection_state.load()
-        for symbol in list(self._open_symbols):
+        for symbol in list(open_symbols | self._open_symbols):
             protection = fresh_protections.get(symbol)
             if not protection or not protection.get("trailing") or not protection.get("trail_distance"):
                 continue
@@ -685,6 +771,8 @@ class Engine:
                 log.exception("Erro no trailing perp de %s: %s", symbol, exc)
                 audit("symbol_cycle_error", symbol=symbol,
                       profile="perp_trailing", error=str(exc))
+
+        return deferred
 
     def _update_perp_trailing_stop(self, symbol: str, protection: dict, price: float) -> None:
         """Move o stop REAL de uma posição perp com trailing ativo
@@ -1615,15 +1703,67 @@ class Engine:
         # pelo market_type real — nunca os dois fazem trabalho no mesmo boot.
         # Rodam ANTES da leitura de equity, de propósito (port Bitget,
         # 20/08/2026): `fetch_balance_usdt` agora LEVANTA em vez de degradar
-        # (correto — cair pro saldo livre seria o bug #3), mas isso significa
+        # (correto — cair pro saldo livre seria o bug #3 antigo, da era
+        # Bybit — não confundir com o bug #3 do port Bitget, 25/08/2026,
+        # comentado logo abaixo), mas isso significa
         # que um blip transitório de rede não pode mais bloquear a
         # reconciliação de fechamento nem o trailing de uma posição JÁ
         # aberta — elas nunca dependeram de saldo pra existir.
         self._check_spot_exits()
-        self._check_perp_exits()
+
+        # Leitura antecipada de posições (bug #3, 25/08/2026): busca UMA VEZ
+        # aqui e reusa tanto em _check_perp_exits quanto em _portfolio_state
+        # logo abaixo — as duas decisões ("este símbolo fechou de verdade?" e
+        # "este símbolo está livre pra uma entrada nova?") passam a enxergar
+        # a MESMA fotografia da exchange, na MESMA ordem (fechamento
+        # reconciliado ANTES do símbolo poder ser considerado livre). Antes,
+        # _check_perp_exits usava self._open_symbols do ciclo ANTERIOR (só
+        # _portfolio_state, chamado depois, atualiza esse atributo) — se uma
+        # posição fechasse de verdade e uma entrada nova no MESMO símbolo
+        # fosse aprovada no MESMO ciclo, a entrada nova sobrescrevia
+        # protection_state[símbolo] antes do fechamento antigo ser
+        # reconciliado, perdendo pra sempre a identidade (stop_id) da
+        # posição fechada — nenhum trade_closed, PnL real nunca contado.
+        # Falha aqui NUNCA bloqueia o fechamento/trailing (rodam com o
+        # fallback stale de sempre, protegidos pela reconfirmação de tpsl) —
+        # mas NÃO pode deixar _portfolio_state buscar uma foto NOVA e
+        # DIFERENTE logo abaixo (achado na revisão adversarial do fix,
+        # 25/08/2026): se a leitura antecipada falhasse aqui e
+        # _portfolio_state tentasse sozinha (comportamento antigo com
+        # positions=None), as duas metades da decisão voltariam a enxergar
+        # fotografias DIFERENTES da exchange — exatamente o mecanismo do bug
+        # #3 original, só que disparado por uma falha de rede em vez de
+        # timing. `fetch_failed` marca esse caso pra pular a avaliação de
+        # entradas DESTE ciclo inteiro (mesmo padrão já usado quando
+        # _portfolio_state levanta abaixo) — nunca decide "símbolo livre?"
+        # sem uma foto confiável e ÚNICA.
+        fresh_positions: list[dict] | None = None
+        fetch_failed = False
+        if self.market_type != "spot" and not self.dry_run:
+            try:
+                fresh_positions = self.client.fetch_open_positions()
+            except Exception as exc:  # noqa: BLE001
+                fetch_failed = True
+                log.warning("Leitura antecipada de posições falhou — "
+                            "_check_perp_exits cai de volta pro snapshot do "
+                            "ciclo anterior neste ciclo, avaliação de "
+                            "entradas novas pulada: %s", exc)
+        fresh_open_symbols = (
+            self._extract_open_symbols(fresh_positions)
+            if fresh_positions is not None else None
+        )
+        deferred_symbols = self._check_perp_exits(fresh_open_symbols)
+
+        if fetch_failed:
+            audit("portfolio_state_read_failed",
+                  error="leitura antecipada de posições falhou neste ciclo "
+                        "(bug #3): avaliação de entradas novas pulada pra "
+                        "nunca decidir 'símbolo livre?' com foto diferente "
+                        "da que _check_perp_exits usou")
+            return
 
         try:
-            state = self._portfolio_state()
+            state = self._portfolio_state(fresh_positions)
         except Exception as exc:  # noqa: BLE001
             log.warning("Leitura de portfólio falhou neste ciclo — saída/"
                         "trailing já rodaram acima; pulando avaliação de "
@@ -1640,8 +1780,29 @@ class Engine:
         # Símbolos "ocupados": já têm posição na exchange OU entrada aprovada
         # NESTE ciclo. Sem isto, daytrade e swing podiam aprovar LONG e SHORT
         # do mesmo símbolo no mesmo ciclo — em modo one-way da Bybit, a segunda
-        # ordem não abre hedge: ela reduz/inverte a primeira.
-        busy: set[str] = set(self._open_symbols)
+        # ordem não abre hedge: ela reduz/inverte a primeira. `| deferred_symbols`
+        # (bug #3, 25/08/2026): um símbolo cujo fechamento _check_perp_exits
+        # ADIOU por incerteza (tpsl_still_pending/tpsl_check_failed) continua
+        # rastreado em protection_state, mas está AUSENTE de self._open_symbols
+        # (a exchange não o listou neste ciclo) — sem forçá-lo aqui, o
+        # risk_manager o veria como livre e aprovaria uma entrada nova que
+        # sobrescreveria a identidade da posição antiga, reproduzindo o bug #3
+        # por um caminho diferente do original.
+        busy: set[str] = set(self._open_symbols) | deferred_symbols
+        # Risco residual aceito e documentado (achado na revisão adversarial
+        # do fix, 25/08/2026): `busy`/`open_positions`/`total_notional`
+        # (acima, em _portfolio_state) ainda dependem de UMA leitura de
+        # fetch_open_positions sem reconfirmação — a mesma proteção via
+        # tpsl que cobre `deferred_symbols` só existe pra símbolos JÁ
+        # rastreados em protection_state (a reconciliação de fechamento só
+        # itera sobre eles). Um símbolo genuinamente aberto mas NUNCA
+        # rastreado (não deveria existir — o executor persiste proteção em
+        # TODA entrada real — mas não é impossível, ex. exatamente entre a
+        # ordem e a persistência) escaparia dos dois. Idêntico ao
+        # comportamento de ANTES deste fix (não é uma regressão); não
+        # corrigido aqui por estar fora do escopo do bug #3 — mitigar
+        # exigiria reconfirmação por tpsl pra TODA posição aberta, não só
+        # pra fechamentos adiados.
         for cfg_symbol in self.cfg["trading"]["symbols"]:
             symbol = self._market_symbol(cfg_symbol)
             for profile_name, pcfg in profiles.items():

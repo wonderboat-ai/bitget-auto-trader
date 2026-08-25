@@ -1752,7 +1752,7 @@ FakePerpClose.TPSL_RESPONSE = {"id": "tpsl-30d2", "stop_trigger": 95.0,
 eng30d2 = engine_mod.Engine(dry_run=False)
 eng30d2.market_type = "perp"
 eng30d2._open_symbols = set()  # sumiu de _open_symbols, mas a tpsl segue pendente
-eng30d2._check_perp_exits()
+deferred30d2 = eng30d2._check_perp_exits()
 ev30d2 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
 tc30d2 = [e for e in ev30d2 if e["event"] == "trade_closed" and e["symbol"] == "DEFER/USDT:USDT"]
 ok("perp: tpsl ainda pendente -> NAO fabrica trade_closed (adia pro proximo ciclo)",
@@ -1763,6 +1763,10 @@ ok("perp: adiamento auditado com reason=tpsl_still_pending",
    len(defer30d2) == 1 and defer30d2[0]["reason"] == "tpsl_still_pending", str(defer30d2))
 ok("perp: protecao PRESERVADA intacta (nunca foi limpa)",
    "DEFER/USDT:USDT" in protection_state.load())
+ok("bug#3: _check_perp_exits devolve DEFER/USDT:USDT no conjunto adiado -- "
+   "run_once() usa isto pra forcar o simbolo em busy, senao uma entrada nova "
+   "aprovada no mesmo ciclo sobrescreveria a protecao preservada acima",
+   deferred30d2 == {"DEFER/USDT:USDT"}, str(deferred30d2))
 protection_state.clear_protection("DEFER/USDT:USDT")
 
 # 30d3. falha na PRÓPRIA reconfirmação (erro de rede) tambem adia -- nunca
@@ -1776,7 +1780,7 @@ FakePerpClose.TPSL_RESPONSE = RuntimeError("timeout simulado")
 eng30d3 = engine_mod.Engine(dry_run=False)
 eng30d3.market_type = "perp"
 eng30d3._open_symbols = set()
-eng30d3._check_perp_exits()
+deferred30d3 = eng30d3._check_perp_exits()
 ev30d3 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
 tc30d3 = [e for e in ev30d3 if e["event"] == "trade_closed" and e["symbol"] == "DEFERR/USDT:USDT"]
 ok("perp: falha ao reconfirmar tpsl -> NAO fabrica trade_closed (adia por precaucao)",
@@ -1787,6 +1791,9 @@ ok("perp: adiamento por falha auditado com reason=tpsl_check_failed",
    len(defer30d3) == 1 and defer30d3[0]["reason"] == "tpsl_check_failed", str(defer30d3))
 ok("perp: protecao PRESERVADA mesmo com a reconfirmacao falhando",
    "DEFERR/USDT:USDT" in protection_state.load())
+ok("bug#3: _check_perp_exits devolve DEFERR/USDT:USDT no conjunto adiado tambem "
+   "na falha de reconfirmacao (nao so no caso tpsl_still_pending)",
+   deferred30d3 == {"DEFERR/USDT:USDT"}, str(deferred30d3))
 protection_state.clear_protection("DEFERR/USDT:USDT")
 _reset_fake_perp_close()
 
@@ -1867,9 +1874,11 @@ eng30g_spot = engine_mod.Engine(dry_run=False)
 eng30g_spot.market_type = "spot"
 protection_state.set_protection("NOOP1/USDT", entry_price=1.0, take_profit=1.1, stop_price=0.9)
 eng30g_spot._open_symbols = set()
-eng30g_spot._check_perp_exits()
+deferred30g_spot = eng30g_spot._check_perp_exits()
 ok("perp: market_type=spot -> _check_perp_exits e no-op (nao mexe na protecao)",
    "NOOP1/USDT" in protection_state.load())
+ok("bug#3: no-op de spot devolve conjunto adiado VAZIO, nao None (run_once "
+   "faz `| deferred_symbols` sem guard extra)", deferred30g_spot == set(), str(deferred30g_spot))
 protection_state.clear_protection("NOOP1/USDT")
 
 eng30g_dry = engine_mod.Engine(dry_run=True)
@@ -1877,9 +1886,11 @@ eng30g_dry.market_type = "perp"
 protection_state.set_protection("NOOP2/USDT:USDT", entry_price=1.0, take_profit=1.1,
                                 stop_price=0.9, stop_id="tpsl-noop2", tp_id=None)
 eng30g_dry._open_symbols = set()
-eng30g_dry._check_perp_exits()
+deferred30g_dry = eng30g_dry._check_perp_exits()
 ok("perp: dry_run=True -> _check_perp_exits e no-op (defesa em profundidade)",
    "NOOP2/USDT:USDT" in protection_state.load())
+ok("bug#3: no-op de dry_run devolve conjunto adiado VAZIO, nao None",
+   deferred30g_dry == set(), str(deferred30g_dry))
 protection_state.clear_protection("NOOP2/USDT:USDT")
 
 # 30h. executor: entrada REAL em perp persiste protection_state com o
@@ -1947,6 +1958,92 @@ ok("executor: entrada perp SHORT persiste side='short'",
 protection_state.clear_protection("PERPSHORT/USDT:USDT")
 engine_mod.BitgetClient = FakeEthQuebrado
 
+# ---------- 30i. bug #3 (25/08/2026): _check_perp_exits() usava
+# self._open_symbols do CICLO ANTERIOR (só _portfolio_state, chamado DEPOIS
+# em run_once, atualiza esse atributo). Se uma posição fechasse de verdade
+# e uma entrada nova no MESMO símbolo fosse aprovada no MESMO ciclo, a
+# entrada nova sobrescrevia protection_state[símbolo] ANTES do fechamento
+# antigo ser reconciliado — identidade da posição fechada perdida pra
+# sempre (nenhum trade_closed, PnL real nunca contado). Fix: run_once passa
+# um snapshot FRESCO (`open_symbols`) pro método, que passa a ter
+# prioridade sobre o atributo stale. Estes dois testes provam o parâmetro
+# isoladamente; o teste de ponta a ponta (run_once completo reproduzindo o
+# incidente real) fica em test_ciclo.py. ----------
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("RACE/USDT:USDT", entry_price=100.0, take_profit=110.0,
+                                stop_price=95.0, size=1.0, stop_id="tpsl-race", tp_id=None)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-race": {"id": "tpsl-race", "status": "closed", "filled": 1.0,
+                 "average": 109.5, "price": 109.5},
+}
+engine_mod.BitgetClient = FakePerpClose
+eng30i = engine_mod.Engine(dry_run=False)
+eng30i.market_type = "perp"
+# Atributo STALE (como ficaria depois de um _portfolio_state do ciclo
+# ANTERIOR, quando a posição ainda estava aberta de verdade) -- se o método
+# caísse de volta nele em vez de usar o snapshot fresco, reconciliaria nada.
+eng30i._open_symbols = {"RACE/USDT:USDT"}
+eng30i._check_perp_exits(open_symbols=set())  # fresco: RACE já fechou
+ev30i = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc30i = [e for e in ev30i if e["event"] == "trade_closed" and e["symbol"] == "RACE/USDT:USDT"]
+ok("bug#3: open_symbols fresco tem prioridade sobre self._open_symbols stale "
+   "-- fechamento real reconciliado mesmo com o atributo desatualizado",
+   len(tc30i) == 1 and tc30i[0]["reason"] == "take_profit", str(tc30i))
+ok("bug#3: protecao da posicao fechada foi limpa", "RACE/USDT:USDT" not in protection_state.load())
+
+# 30i2. sem open_symbols explícito (toda chamada isolada desta suíte, e
+# qualquer falha na leitura antecipada de run_once): cai de volta em
+# self._open_symbols -- MESMO comportamento de antes do fix, sem regressão.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("RACE2/USDT:USDT", entry_price=100.0, take_profit=110.0,
+                                stop_price=95.0, size=1.0, stop_id="tpsl-race2", tp_id=None)
+eng30i2 = engine_mod.Engine(dry_run=False)
+eng30i2.market_type = "perp"
+eng30i2._open_symbols = {"RACE2/USDT:USDT"}  # stale, mas SEM snapshot fresco pra substituir
+eng30i2._check_perp_exits()  # sem argumento -> fallback
+ev30i2 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()] if AUDIT.exists() else []
+tc30i2 = [e for e in ev30i2 if e["event"] == "trade_closed" and e["symbol"] == "RACE2/USDT:USDT"]
+ok("bug#3: sem open_symbols explicito, fallback pro atributo preserva o "
+   "comportamento pre-fix (simbolo tratado como ainda aberto, nada reconciliado)",
+   len(tc30i2) == 0, str(tc30i2))
+ok("bug#3 fallback: protecao PRESERVADA (nao foi tratada como fechada)",
+   "RACE2/USDT:USDT" in protection_state.load())
+protection_state.clear_protection("RACE2/USDT:USDT")
+_reset_fake_perp_close()
+engine_mod.BitgetClient = FakeEthQuebrado
+
+# 30i3. _portfolio_state(positions=...) reusa o snapshot passado em vez de
+# buscar de novo -- economiza 1 chamada de rede por ciclo E é a outra
+# metade do fix (a MESMA leitura decide fechamento e entrada nova).
+class FakeContaPositions:
+    is_testnet = True
+
+    def __init__(self, *a, **k):
+        self.fetch_open_positions_calls = 0
+
+    def fetch_balance_usdt(self):
+        return 500.0
+
+    def fetch_open_positions(self):
+        self.fetch_open_positions_calls += 1
+        return [{"symbol": "NAOPASSADO/USDT:USDT", "notional": 10.0}]
+
+
+engine_mod.BitgetClient = FakeContaPositions
+eng30i3 = engine_mod.Engine(dry_run=True)
+eng30i3.market_type = "perp"
+st30i3 = eng30i3._portfolio_state(positions=[{"symbol": "PASSADO/USDT:USDT", "notional": 5.0}])
+ok("bug#3: _portfolio_state(positions=...) usa a lista passada, nao busca de novo",
+   eng30i3.client.fetch_open_positions_calls == 0
+   and eng30i3._open_symbols == {"PASSADO/USDT:USDT"}, str(eng30i3._open_symbols))
+st30i3b = eng30i3._portfolio_state()  # sem positions -> busca sozinho, como sempre
+ok("bug#3: _portfolio_state() sem positions preserva o comportamento de sempre (busca)",
+   eng30i3.client.fetch_open_positions_calls == 1
+   and eng30i3._open_symbols == {"NAOPASSADO/USDT:USDT"}, str(eng30i3._open_symbols))
+engine_mod.BitgetClient = FakeEthQuebrado
+
 # ---------- 31. perp: trailing stop MOVE de verdade -- reescrita para o modelo
 # ATÔMICO da Bitget (20/08/2026, validado ao vivo com dinheiro real). Diferente
 # da Bybit (cancelar a ordem antiga + criar outra + re-armar se a criação
@@ -1959,6 +2056,7 @@ engine_mod.BitgetClient = FakeEthQuebrado
 # precisa do sinal invertido em tudo -- pico vira fundo, sobe vira desce). ----------
 class FakePerpTrailing(FakePerpClose):
     MOVE_RESPONSES: list = []  # respostas/excecoes de move_stop_loss, na ordem
+    TICKER_LAST: float | None = None  # so' usado pelo loop de trailing de _check_perp_exits
 
     def move_stop_loss(self, order_id, symbol, new_stop):
         self.calls.append(("move_stop_loss", order_id, new_stop))
@@ -1969,12 +2067,20 @@ class FakePerpTrailing(FakePerpClose):
             return resp
         return {"id": order_id}  # orderId NAO muda -- validado ao vivo em 20/08
 
+    def fetch_ticker(self, symbol):
+        # so' o loop de trailing dentro de _check_perp_exits usa isto --
+        # os testes 31a-31i chamam _update_perp_trailing_stop DIRETO, com o
+        # preco como argumento, e nunca passam por aqui.
+        self.calls.append(("fetch_ticker", symbol))
+        return {"last": type(self).TICKER_LAST}
+
 
 def _reset_fake_perp_trailing():
     FakePerpTrailing.ORDER_RESPONSES = {}
     FakePerpTrailing.CLOSE_FILL = None
     FakePerpTrailing.TPSL_RESPONSE = None
     FakePerpTrailing.MOVE_RESPONSES = []
+    FakePerpTrailing.TICKER_LAST = None
 
 
 engine_mod.BitgetClient = FakePerpTrailing
@@ -2166,6 +2272,51 @@ try:
 except Exception:
     nao_propagou31i = False
 ok("perp trailing: sem stop_id/size -> aborta sem crashar", nao_propagou31i)
+
+# 31j. bug #3 (25/08/2026, achado na revisão adversarial do fix): o loop de
+# TRAILING dentro de _check_perp_exits() usa `open_symbols | self._open_symbols`
+# -- não só o snapshot fresco. Antes desta correção, um símbolo rastreado com
+# trailing=True que sumisse do fetch fresco por 1 ciclo (a MESMA classe de
+# lapso transitório já medida ao vivo nos bugs #1/#2 desta sessão) deixava de
+# ter o stop movido NESSE ciclo, mesmo com o preço favorável -- só porque o
+# loop passou a usar exclusivamente o snapshot fresco em vez do de sempre
+# (que, por acidente de ordem, era sempre o do ciclo ANTERIOR). Este teste
+# prova que o símbolo AUSENTE do fresco mas presente no self._open_symbols
+# stale ainda tem o trailing verificado -- _update_perp_trailing_stop
+# reconfirma via fetch_position_tpsl antes de mover qualquer coisa, então
+# isto nunca move um stop de posição já genuinamente fechada.
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+# Limpa tudo que os testes 31a-31i acumularam em protection_state.json --
+# aquelas seções chamam _update_perp_trailing_stop DIRETO (nunca
+# clear_protection depois) e este teste é o PRIMEIRO da seção a rodar
+# _check_perp_exits() de verdade, que escaneia protection_state INTEIRO;
+# sem isto, símbolos alheios (BTC/XRP/DOGE/...) também seriam varridos —
+# inofensivo pro resultado deste teste (ele só afirma sobre STALE/USDT:USDT),
+# mas deixa o teste dependendo de um acidente de exclusão em vez de um
+# baseline limpo e determinístico.
+for _s31j in list(protection_state.load()):
+    protection_state.clear_protection(_s31j)
+protection_state.set_protection("STALE/USDT:USDT", entry_price=100.0, take_profit=None,
+                                stop_price=95.0, size=2.0, stop_id="tpsl-31j", tp_id=None,
+                                side="long", profile="swing", trailing=True,
+                                trail_distance=5.0, peak_price=100.0)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-31j", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
+FakePerpTrailing.TICKER_LAST = 110.0  # favoravel o bastante pra mover (peak-trail=105 > stop 95)
+eng31j = _eng31()
+eng31j._open_symbols = {"STALE/USDT:USDT"}  # stale (ciclo anterior) -- unica fonte que inclui o simbolo
+eng31j._check_perp_exits(open_symbols=set())  # fresco: STALE ausente (lapso transitorio)
+ok("bug#3: trailing verificado mesmo com o simbolo AUSENTE do snapshot fresco, "
+   "gracas a uniao com self._open_symbols (stale)",
+   any(c[0] == "move_stop_loss" and c[1] == "tpsl-31j"
+       for c in eng31j.client.calls), str(eng31j.client.calls))
+ev31j = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+ok("bug#3: trailing_stop_moved auditado pra STALE/USDT:USDT apesar do lapso no fresco",
+   any(e["event"] == "trailing_stop_moved" and e["symbol"] == "STALE/USDT:USDT" for e in ev31j),
+   str(ev31j))
+protection_state.clear_protection("STALE/USDT:USDT")
+_reset_fake_perp_trailing()
 
 engine_mod.BitgetClient = FakeEthQuebrado
 
