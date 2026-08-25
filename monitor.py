@@ -1,0 +1,463 @@
+"""Monitor ao vivo do motor, no próprio terminal — sem barra de rolagem.
+
+A cada atualização a tela inteira é REESCRITA no lugar (buffer alternado do
+terminal, como `htop`/`less`) em vez de imprimir linha após linha: nunca
+acumula histórico pra rolar, sempre mostra o estado ATUAL.
+
+SÓ LEITURA — mesma garantia de `src/supervision/state_reader.py` e do MCP:
+nunca cria, cancela ou modifica ordem, nunca escreve em `state/control.json`.
+Fontes de dado:
+  - BitgetClient (cotação/posições/saldo AO VIVO, direto na exchange)
+  - state/spot_protections.json (stop/alvo/trailing rastreados por símbolo)
+  - state/kill_switch_state.json / cooldown_state.json
+  - logs/audit.jsonl (sinal mais recente por símbolo, atividade recente,
+    contagem de quantas vezes o trailing já moveu a posição atual)
+
+Roda em paralelo ao motor — é um processo INDEPENDENTE, só observa.
+
+    .venv\\Scripts\\python.exe monitor.py [--interval N]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+# UTF-8 sempre (mesmo fix já aplicado em run_backtest.py/run_walkforward.py):
+# o console do Windows abre em cp1252 por padrão, e os símbolos usados aqui
+# (●, █, ▲...) quebrariam com UnicodeEncodeError na primeira atualização.
+sys.stdout.reconfigure(encoding="utf-8")
+
+from rich.align import Align  # noqa: E402
+from rich.console import Console, Group  # noqa: E402
+from rich.live import Live  # noqa: E402
+from rich.panel import Panel  # noqa: E402
+from rich.table import Table  # noqa: E402
+from rich.text import Text  # noqa: E402
+
+import config.settings as settings  # noqa: E402
+from src.exchange.bitget_client import BitgetClient  # noqa: E402
+from src.execution import protection_state  # noqa: E402
+
+AUDIT_PATH = ROOT / "logs" / "audit.jsonl"
+KILL_SWITCH_PATH = ROOT / "state" / "kill_switch_state.json"
+COOLDOWN_PATH = ROOT / "state" / "cooldown_state.json"
+
+# Eventos que entram no feed de "atividade recente", traduzidos abaixo.
+EVENTOS_FEED = {
+    "order_executed", "trade_closed", "trailing_stop_moved",
+    "cooldown_triggered", "cooldown_reset", "kill_switch_tripped",
+    "kill_switch_reset", "naked_position_close", "naked_position_close_failed",
+    "symbol_cycle_error", "cycle_error", "engine_crash_restart",
+    "engine_supervisor_giveup", "engine_start", "engine_stop",
+    "perp_close_reconcile_deferred",
+}
+EVENTOS_SINAL = {"signal_approved", "signal_vetoed"}
+
+
+def _curto(symbol: str) -> str:
+    """'BTC/USDT:USDT' -> 'BTC'."""
+    return symbol.split("/")[0]
+
+
+def _fmt_preco(v) -> str:
+    if v is None:
+        return "—"
+    v = float(v)
+    if v >= 1000:
+        return f"{v:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+    if v >= 1:
+        return f"{v:,.4f}".replace(",", "_").replace(".", ",").replace("_", ".")
+    return f"{v:.6f}"
+
+
+def _fmt_usd(v, signed: bool = True) -> str:
+    if v is None:
+        return "—"
+    v = float(v)
+    sinal = "+" if (signed and v >= 0) else ""
+    return f"{sinal}{v:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _fmt_pct(v) -> str:
+    if v is None:
+        return "—"
+    sinal = "+" if v >= 0 else ""
+    return f"{sinal}{v:.2f}%".replace(".", ",")
+
+
+def _idade(ts_iso: str | None, agora: datetime) -> str:
+    if not ts_iso:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(ts_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return "?"
+    seg = (agora - dt).total_seconds()
+    if seg < 60:
+        return f"{int(seg)}s"
+    if seg < 3600:
+        return f"{int(seg // 60)}min"
+    if seg < 86400:
+        h = seg / 3600
+        return f"{h:.1f}h"
+    return f"{seg / 86400:.1f}d"
+
+
+def _gauge(preco: float | None, stop: float | None, alvo: float | None, side: str) -> Text:
+    """Barra de 10 blocos entre STOP (0%, perigo) e ALVO (100%, lucro)."""
+    if preco is None or stop is None or not alvo or stop == alvo:
+        return Text("—", style="dim")
+    if side == "short":
+        pct = (stop - preco) / (stop - alvo)
+    else:
+        pct = (preco - stop) / (alvo - stop)
+    pct = max(0.0, min(1.0, pct))
+    cheio = round(pct * 10)
+    cor = "red" if pct < 0.25 else ("yellow" if pct < 0.6 else "green")
+    barra = Text()
+    barra.append("█" * cheio, style=cor)
+    barra.append("░" * (10 - cheio), style="grey37")
+    barra.append(f" {pct*100:>3.0f}%", style=cor)
+    return barra
+
+
+class Feed:
+    """Lê logs/audit.jsonl de forma incremental (só as linhas NOVAS a cada
+    ciclo) e mantém em memória: (a) o último sinal por símbolo, (b) um feed
+    curto de atividade recente, (c) quantas vezes o trailing já moveu a
+    posição ATUAL de cada símbolo (zera se o stop_id mudar — posição nova).
+    Evita reler o arquivo inteiro (milhares de linhas) a cada atualização."""
+
+    def __init__(self) -> None:
+        self._offset = 0
+        self.ultimo_sinal: dict[str, dict] = {}
+        self.recentes: deque[dict] = deque(maxlen=8)
+        self.trailing_count: dict[str, int] = {}
+        self.ultimo_evento_ts: str | None = None
+        self.ultimo_engine_start: dict | None = None
+        self.hoje_pnl: float = 0.0
+        self._hoje_utc = datetime.now(timezone.utc).date()
+
+    def _processa(self, ev: dict, protecoes_atuais: dict[str, dict]) -> None:
+        tipo = ev.get("event")
+        self.ultimo_evento_ts = ev.get("ts")
+        if tipo in EVENTOS_SINAL and ev.get("symbol"):
+            self.ultimo_sinal[ev["symbol"]] = ev
+        if tipo in EVENTOS_FEED:
+            self.recentes.append(ev)
+        if tipo == "engine_start":
+            self.ultimo_engine_start = ev
+        if tipo == "trailing_stop_moved" and ev.get("symbol"):
+            sym = ev["symbol"]
+            sid = protecoes_atuais.get(sym, {}).get("stop_id")
+            if sid and ev.get("stop_id") == sid:
+                self.trailing_count[sym] = self.trailing_count.get(sym, 0) + 1
+        if tipo == "trade_closed" and ev.get("pnl_usdt") is not None:
+            ts = ev.get("ts", "")
+            try:
+                d = datetime.fromisoformat(ts.replace("Z", "+00:00")).date()
+            except ValueError:
+                d = None
+            if d == self._hoje_utc:
+                self.hoje_pnl += float(ev["pnl_usdt"])
+
+    def atualiza(self, protecoes_atuais: dict[str, dict]) -> None:
+        if datetime.now(timezone.utc).date() != self._hoje_utc:
+            self._hoje_utc = datetime.now(timezone.utc).date()
+            self.hoje_pnl = 0.0
+        if not AUDIT_PATH.exists():
+            return
+        try:
+            with open(AUDIT_PATH, "r", encoding="utf-8") as fh:
+                fh.seek(self._offset)
+                novas = fh.readlines()
+                self._offset = fh.tell()
+        except OSError:
+            return
+        for ln in novas:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            self._processa(ev, protecoes_atuais)
+
+    def semeia(self, protecoes_atuais: dict[str, dict]) -> None:
+        """Primeira leitura: o arquivo INTEIRO (mesma escolha de
+        `state_reader._read_audit()` — poucos ms mesmo com dezenas de
+        milhares de linhas, e é custo de UMA vez só, não por ciclo), pra já
+        abrir com sinal/atividade/contagem de trailing preenchidos em vez de
+        uma tela vazia até o próximo evento real acontecer.
+
+        Um corte por linha aqui (ex.: só as últimas N) já foi tentado e
+        descartado: `_processa` só conta um `trailing_stop_moved` pro total
+        de um símbolo se o `stop_id` do evento bate com o da proteção ATUAL
+        — ou seja, precisa alcançar o `order_executed` que abriu essa
+        posição pra contar certo desde o início. Numa posição aberta há
+        mais de 1 dia (comum neste projeto — trailing move é raro, o
+        símbolo pode passar dias sem stop novo), um corte de milhares de
+        linhas ainda fica AQUÉM do order_executed, e o contador sai errado
+        silenciosamente (medido: cortar nas últimas 4000 linhas subestimou
+        o trailing do ETH em 2 movimentos reais)."""
+        if not AUDIT_PATH.exists():
+            return
+        with open(AUDIT_PATH, "r", encoding="utf-8") as fh:
+            linhas = fh.readlines()
+            self._offset = fh.tell()
+        for ln in linhas:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            self._processa(ev, protecoes_atuais)
+
+
+TRADUCAO_EVENTO = {
+    "order_executed": lambda e: f"[green]entrada[/] {_curto(e['symbol'])} {e.get('side','')} @ {_fmt_preco(e.get('entry_price'))}",
+    "trade_closed": lambda e: (
+        f"[{'green' if (e.get('pnl_usdt') or 0) >= 0 else 'red'}]fechou[/] "
+        f"{_curto(e['symbol'])} ({e.get('reason','?')}) pnl={_fmt_usd(e.get('pnl_usdt'))}"
+    ),
+    "trailing_stop_moved": lambda e: f"[cyan]trailing[/] {_curto(e['symbol'])} stop {_fmt_preco(e.get('old_stop'))}→{_fmt_preco(e.get('new_stop'))}",
+    "cooldown_triggered": lambda e: f"[yellow]cooldown[/] {_curto(e['symbol'])} por {e.get('cooldown_minutes','?')}min",
+    "cooldown_reset": lambda e: f"[cyan]cooldown liberado[/] {_curto(e['symbol'])}",
+    "kill_switch_tripped": lambda e: f"[bold red]KILL SWITCH DISPAROU[/] {e.get('reason','')}",
+    "kill_switch_reset": lambda e: "[bold cyan]kill switch resetado[/]",
+    "naked_position_close": lambda e: f"[yellow]fechamento de emergência[/] {_curto(e.get('symbol','?'))}",
+    "naked_position_close_failed": lambda e: f"[bold red]POSIÇÃO SEM PROTEÇÃO[/] {_curto(e.get('symbol','?'))}",
+    "symbol_cycle_error": lambda e: f"[red]erro[/] {_curto(e.get('symbol','?'))}: {str(e.get('error',''))[:60]}",
+    "cycle_error": lambda e: f"[red]erro de ciclo[/]: {str(e.get('error',''))[:60]}",
+    "engine_crash_restart": lambda e: "[red]motor caiu e reiniciou sozinho[/]",
+    "engine_supervisor_giveup": lambda e: "[bold red]MOTOR PAROU — supervisor desistiu de reiniciar[/]",
+    "engine_start": lambda e: f"[green]motor ligou[/] ({e.get('environment','?')})",
+    "engine_stop": lambda e: f"[yellow]motor desligou[/] ({e.get('reason','?')})",
+    "perp_close_reconcile_deferred": lambda e: f"[dim]{_curto(e.get('symbol','?'))}: fechamento incerto, adiado ({e.get('reason','')})[/]",
+}
+
+
+def _traduz(ev: dict, agora: datetime) -> Text:
+    fn = TRADUCAO_EVENTO.get(ev.get("event"))
+    corpo = fn(ev) if fn else ev.get("event", "?")
+    linha = f"[dim]{_idade(ev.get('ts'), agora):>5}[/] {corpo}"
+    return Text.from_markup(linha)
+
+
+def _painel_cabecalho(feed: Feed, saldo: dict, kill: dict, cooldowns: dict, agora: datetime) -> Panel:
+    idade_evento = _idade(feed.ultimo_evento_ts, agora)
+    seg = None
+    if feed.ultimo_evento_ts:
+        try:
+            dt = datetime.fromisoformat(feed.ultimo_evento_ts.replace("Z", "+00:00"))
+            seg = (agora - dt).total_seconds()
+        except ValueError:
+            pass
+    if seg is None:
+        status = Text("○ SEM DADOS", style="bold dim")
+    elif seg < 90:
+        status = Text("● LIGADO", style="bold green")
+    elif seg < 300:
+        status = Text(f"● SEM NOVIDADE HÁ {idade_evento}", style="bold yellow")
+    else:
+        status = Text(f"○ PARECE PARADO (sem eventos há {idade_evento})", style="bold red")
+
+    amb = (feed.ultimo_engine_start or {}).get("environment", "?")
+    ligou_ha = _idade((feed.ultimo_engine_start or {}).get("ts"), agora) if feed.ultimo_engine_start else "?"
+
+    ks_txt = Text("livre", style="green") if not kill.get("halted") else Text(
+        f"TRAVADO ({kill.get('reason','')})", style="bold red")
+
+    cds = [s for s, c in cooldowns.items() if c.get("cooldown_until")]
+    cd_txt = Text(", ".join(_curto(s) for s in cds), style="yellow") if cds else Text("livre", style="green")
+
+    equity = saldo.get("equity")
+    upnl = saldo.get("upnl_total")
+    upnl_pct = (upnl / equity * 100) if (equity and upnl is not None and equity) else None
+
+    linha1 = Text()
+    linha1.append_text(status)
+    linha1.append(f"   ambiente: {amb}   ligado há: {ligou_ha}   ")
+    linha1.append("kill switch: ")
+    linha1.append_text(ks_txt)
+    linha1.append("   cooldown: ")
+    linha1.append_text(cd_txt)
+
+    linha2 = Text()
+    linha2.append(f"Equity: {_fmt_usd(equity, signed=False)} USDT   ")
+    linha2.append("uPnL aberto: ")
+    linha2.append(f"{_fmt_usd(upnl)} ({_fmt_pct(upnl_pct)})", style="green" if (upnl or 0) >= 0 else "red")
+    linha2.append("   PnL realizado hoje: ")
+    linha2.append(f"{_fmt_usd(feed.hoje_pnl)}", style="green" if feed.hoje_pnl >= 0 else "red")
+
+    return Panel(Group(linha1, linha2), title="Bitget Auto Trader — monitor ao vivo", border_style="cyan")
+
+
+def _tabela_simbolos(symbols: list[str], precos: dict, posicoes: dict, protecoes: dict,
+                      feed: Feed, cfg_leverage: int) -> Table:
+    t = Table(expand=True, border_style="grey37")
+    for col, justify in (("Símb.", "left"), ("Cotação", "right"), ("Posição", "center"),
+                         ("Entrada", "right"), ("Stop", "right"), ("Alvo", "right"),
+                         ("Progresso (stop→alvo)", "left"), ("Alav.", "center"),
+                         ("Trailing", "center"), ("uPnL", "right"), ("Sinal / status", "left")):
+        t.add_column(col, justify=justify)
+
+    for symbol in symbols:
+        curto = _curto(symbol)
+        preco = precos.get(symbol)
+        pos = posicoes.get(symbol)
+        prot = protecoes.get(symbol)
+
+        if pos:
+            side = pos.get("side", "long")
+            pill = Text(" LONG " if side == "long" else " SHORT ",
+                        style="bold black on green" if side == "long" else "bold black on red")
+            entrada = prot.get("entry_price") if prot else pos.get("entryPrice")
+            stop = prot.get("stop_price") if prot else None
+            alvo = prot.get("take_profit") if prot else None
+            lev = pos.get("leverage")
+            if not lev:
+                alav = "?"
+            else:
+                alav = f"{lev:.0f}x" if float(lev).is_integer() else f"{lev}x"
+            trail_n = feed.trailing_count.get(symbol, 0)
+            trailing_txt = (f"▲ {trail_n}x" if trail_n else "ainda não") if (prot or {}).get("trailing") else "desligado"
+            upnl = pos.get("unrealizedPnl")
+            notional = pos.get("notional") or 0
+            upnl_pct = (upnl / notional * 100) if (upnl is not None and notional) else None
+            upnl_txt = Text(f"{_fmt_usd(upnl)} ({_fmt_pct(upnl_pct)})",
+                             style="green" if (upnl or 0) >= 0 else "red")
+            perfil = (prot or {}).get("profile") or "?"
+            status = Text(f"aberta ({perfil})", style="dim")
+            gauge = _gauge(preco, stop, alvo, side)
+        else:
+            pill = Text(" — ", style="dim")
+            entrada = stop = alvo = None
+            alav = f"cfg: {cfg_leverage}x"
+            trailing_txt = "—"
+            upnl_txt = Text("—", style="dim")
+            gauge = Text("—", style="dim")
+            sinal = feed.ultimo_sinal.get(symbol)
+            if not sinal:
+                status = Text("sem sinal ainda", style="dim")
+            elif sinal.get("event") == "signal_approved":
+                status = Text(f"{sinal.get('direction','?').upper()} aprovado (aguardando execução)", style="cyan")
+            else:
+                motivo = sinal.get("reason", "?")
+                if "FLAT" in motivo:
+                    status = Text("FLAT — sem sinal", style="dim")
+                else:
+                    status = Text(f"vetado: {motivo}"[:48], style="yellow")
+
+        t.add_row(
+            curto, _fmt_preco(preco), pill, _fmt_preco(entrada), _fmt_preco(stop),
+            _fmt_preco(alvo), gauge, alav, trailing_txt, upnl_txt, status,
+        )
+    return t
+
+
+def _painel_atividade(feed: Feed, agora: datetime) -> Panel:
+    if not feed.recentes:
+        corpo = Text("(nenhum evento relevante ainda)", style="dim")
+    else:
+        linhas = [_traduz(e, agora) for e in reversed(feed.recentes)]
+        corpo = Group(*linhas)
+    return Panel(corpo, title="Atividade recente (últimos 8 eventos)", border_style="grey37")
+
+
+def render(symbols: list[str], client: BitgetClient, cfg: dict, feed: Feed) -> Group:
+    agora = datetime.now(timezone.utc)
+
+    protecoes = protection_state.load()
+
+    try:
+        posicoes_lista = client.fetch_open_positions()
+        posicoes = {p["symbol"]: p for p in posicoes_lista if p.get("symbol")}
+        erro_posicoes = None
+    except Exception as exc:  # noqa: BLE001
+        posicoes, erro_posicoes = {}, str(exc)
+
+    try:
+        equity = client.fetch_balance_usdt()
+        erro_saldo = None
+    except Exception as exc:  # noqa: BLE001
+        equity, erro_saldo = None, str(exc)
+
+    upnl_total = sum(float(p.get("unrealizedPnl") or 0) for p in posicoes.values())
+    saldo = {"equity": equity, "upnl_total": upnl_total}
+
+    precos: dict[str, float | None] = {}
+    for symbol in symbols:
+        if symbol in posicoes and posicoes[symbol].get("markPrice"):
+            precos[symbol] = posicoes[symbol]["markPrice"]
+            continue
+        try:
+            precos[symbol] = client.fetch_ticker(symbol).get("last")
+        except Exception:  # noqa: BLE001
+            precos[symbol] = None
+
+    feed.atualiza(protecoes)
+
+    try:
+        kill = json.loads(KILL_SWITCH_PATH.read_text(encoding="utf-8")) if KILL_SWITCH_PATH.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        kill = {}
+    try:
+        cooldowns = json.loads(COOLDOWN_PATH.read_text(encoding="utf-8")) if COOLDOWN_PATH.exists() else {}
+    except (OSError, json.JSONDecodeError):
+        cooldowns = {}
+
+    cfg_leverage = ((cfg.get("per_trade") or {}).get("max_leverage")) or "?"
+
+    partes = [
+        _painel_cabecalho(feed, saldo, kill, cooldowns, agora),
+        _tabela_simbolos(symbols, precos, posicoes, protecoes, feed, cfg_leverage),
+        _painel_atividade(feed, agora),
+    ]
+    avisos = []
+    if erro_posicoes:
+        avisos.append(f"[red]falha lendo posições: {erro_posicoes}[/]")
+    if erro_saldo:
+        avisos.append(f"[red]falha lendo saldo: {erro_saldo}[/]")
+    if avisos:
+        partes.append(Panel(Text.from_markup("\n".join(avisos)), border_style="red"))
+    partes.append(Align.center(Text("Ctrl+C pra sair — este monitor é só leitura, não mexe no motor.", style="dim")))
+    return Group(*partes)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--interval", type=float, default=5.0, help="segundos entre atualizações (padrão: 5)")
+    args = ap.parse_args()
+
+    cfg = settings.load_risk_config()
+    symbols = list(cfg["trading"]["symbols"])
+    client = BitgetClient(settings.get_bitget_credentials())
+
+    feed = Feed()
+    feed.semeia(protection_state.load())
+
+    console = Console()
+    with Live(console=console, screen=True, auto_refresh=False) as live:
+        try:
+            while True:
+                live.update(render(symbols, client, cfg, feed))
+                live.refresh()
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
