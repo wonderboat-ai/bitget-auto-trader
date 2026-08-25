@@ -50,6 +50,9 @@ AUDIT_PATH = ROOT / "logs" / "audit.jsonl"
 KILL_SWITCH_PATH = ROOT / "state" / "kill_switch_state.json"
 COOLDOWN_PATH = ROOT / "state" / "cooldown_state.json"
 
+MONITOR_VERSION = "1.1"
+
+
 # Eventos que entram no feed de "atividade recente", traduzidos abaixo.
 EVENTOS_FEED = {
     "order_executed", "trade_closed", "trailing_stop_moved",
@@ -111,22 +114,61 @@ def _idade(ts_iso: str | None, agora: datetime) -> str:
     return f"{seg / 86400:.1f}d"
 
 
-def _gauge(preco: float | None, stop: float | None, alvo: float | None, side: str) -> Text:
-    """Barra de 10 blocos entre STOP (0%, perigo) e ALVO (100%, lucro)."""
-    if preco is None or stop is None or not alvo or stop == alvo:
-        return Text("—", style="dim")
-    if side == "short":
-        pct = (stop - preco) / (stop - alvo)
-    else:
-        pct = (preco - stop) / (alvo - stop)
-    pct = max(0.0, min(1.0, pct))
-    cheio = round(pct * 10)
-    cor = "red" if pct < 0.25 else ("yellow" if pct < 0.6 else "green")
-    barra = Text()
-    barra.append("█" * cheio, style=cor)
-    barra.append("░" * (10 - cheio), style="grey37")
-    barra.append(f" {pct*100:>3.0f}%", style=cor)
-    return barra
+LARGURA_PCT = 5          # " 100%" — o sufixo tem largura fixa em qualquer caso
+# Mínimo: 3 blocos + " 27%" = 8 colunas, pra que o PERCENTUAL sobreviva num
+# terminal apertado (a barra vira decoração, o número é o dado).
+GAUGE_MIN_BLOCOS = 3
+# Teto ANUNCIADO à tabela (via __rich_measure__). Com expand=True o rich
+# reparte a sobra de largura em proporção ao máximo de cada coluna — anunciar
+# um teto alto demais faz esta coluna sugar a folga da tabela inteira e
+# espremer Cotação/Stop/Alvo. 21 blocos já lê bem e é a largura do próprio
+# cabeçalho ("Progresso (stop→alvo)"), que é o piso da coluna de qualquer jeito.
+GAUGE_MAX_ANUNCIADO = 21
+# Teto de DESENHO: se mesmo assim a coluna receber mais que o anunciado, a
+# barra acompanha em vez de deixar buraco morto à direita.
+GAUGE_MAX_BLOCOS = 60
+
+
+class Gauge:
+    """Barra entre STOP (0%, perigo) e ALVO (100%, lucro), do tamanho da COLUNA.
+
+    Antes eram 10 blocos fixos. O cabeçalho "Progresso (stop→alvo)" tem 21
+    caracteres, então a coluna nunca ficava menor que isso — e a barra de 14
+    (10 blocos + " 27%") deixava um buraco morto de 7 colunas em toda linha,
+    numa tabela que já disputa cada caractere de largura.
+
+    Um `Text` não tem como saber quanto espaço recebeu; um renderable, sim: o
+    rich passa a largura disponível em `options.max_width` na hora de desenhar,
+    e `__rich_measure__` diz de quanto ele precisa no mínimo/máximo pra tabela
+    dimensionar a coluna. Com isso a barra passa a ocupar exatamente o que a
+    coluna tem, em qualquer largura de terminal."""
+
+    def __init__(self, preco, stop, alvo, side: str) -> None:
+        if preco is None or stop is None or not alvo or stop == alvo:
+            self.pct = None
+        elif side == "short":
+            self.pct = max(0.0, min(1.0, (stop - preco) / (stop - alvo)))
+        else:
+            self.pct = max(0.0, min(1.0, (preco - stop) / (alvo - stop)))
+
+    def __rich_measure__(self, console, options):
+        from rich.measure import Measurement
+        if self.pct is None:
+            return Measurement(1, 1)
+        return Measurement(GAUGE_MIN_BLOCOS + LARGURA_PCT, GAUGE_MAX_ANUNCIADO + LARGURA_PCT)
+
+    def __rich_console__(self, console, options):
+        if self.pct is None:
+            yield Text("—", style="dim")
+            return
+        blocos = max(GAUGE_MIN_BLOCOS, min(GAUGE_MAX_BLOCOS, options.max_width - LARGURA_PCT))
+        cheio = round(self.pct * blocos)
+        cor = "red" if self.pct < 0.25 else ("yellow" if self.pct < 0.6 else "green")
+        barra = Text(no_wrap=True, overflow="crop")
+        barra.append("█" * cheio, style=cor)
+        barra.append("░" * (blocos - cheio), style="grey37")
+        barra.append(f" {self.pct * 100:>3.0f}%", style=cor)
+        yield barra
 
 
 class Feed:
@@ -143,8 +185,10 @@ class Feed:
         self.trailing_count: dict[str, int] = {}
         self.ultimo_evento_ts: str | None = None
         self.ultimo_engine_start: dict | None = None
+        self.ultimo_engine_stop: dict | None = None
         self.hoje_pnl: float = 0.0
         self._hoje_utc = datetime.now(timezone.utc).date()
+        self._falha_coleta_ativa = False
 
     def _processa(self, ev: dict, protecoes_atuais: dict[str, dict]) -> None:
         tipo = ev.get("event")
@@ -155,6 +199,8 @@ class Feed:
             self.recentes.append(ev)
         if tipo == "engine_start":
             self.ultimo_engine_start = ev
+        if tipo == "engine_stop":
+            self.ultimo_engine_stop = ev
         if tipo == "trailing_stop_moved" and ev.get("symbol"):
             sym = ev["symbol"]
             sid = protecoes_atuais.get(sym, {}).get("stop_id")
@@ -168,6 +214,20 @@ class Feed:
                 d = None
             if d == self._hoje_utc:
                 self.hoje_pnl += float(ev["pnl_usdt"])
+
+    def registra_falha_coleta(self, mensagem: str, agora: datetime) -> None:
+        """Chamado pelo `render()` quando a leitura AO VIVO na exchange (posição/
+        saldo) falha neste ciclo — não é o motor que caiu, é o PRÓPRIO monitor que
+        não conseguiu coletar. Só empilha uma linha nova em "atividade recente" na
+        TRANSIÇÃO ok→falha (senão cada refresh de 5s duplicaria a mesma linha)."""
+        if not self._falha_coleta_ativa:
+            self._falha_coleta_ativa = True
+            self.recentes.append({
+                "event": "monitor_bug", "ts": agora.isoformat(), "mensagem": mensagem,
+            })
+
+    def registra_coleta_ok(self) -> None:
+        self._falha_coleta_ativa = False
 
     def atualiza(self, protecoes_atuais: dict[str, dict]) -> None:
         if datetime.now(timezone.utc).date() != self._hoje_utc:
@@ -245,6 +305,7 @@ TRADUCAO_EVENTO = {
     "engine_start": lambda e: f"[green]motor ligou[/] ({e.get('environment','?')})",
     "engine_stop": lambda e: f"[yellow]motor desligou[/] ({e.get('reason','?')})",
     "perp_close_reconcile_deferred": lambda e: f"[dim]{_curto(e.get('symbol','?'))}: fechamento incerto, adiado ({e.get('reason','')})[/]",
+    "monitor_bug": lambda e: f"[bold red]BUG[/] falha coletando dados da exchange: {str(e.get('mensagem',''))[:70]}",
 }
 
 
@@ -255,26 +316,50 @@ def _traduz(ev: dict, agora: datetime) -> Text:
     return Text.from_markup(linha)
 
 
-def _painel_cabecalho(feed: Feed, saldo: dict, kill: dict, cooldowns: dict, agora: datetime) -> Panel:
-    idade_evento = _idade(feed.ultimo_evento_ts, agora)
-    seg = None
+def _painel_cabecalho(feed: Feed, saldo: dict, kill: dict, cooldowns: dict, agora: datetime,
+                       falha_coleta: str | None) -> Panel:
+    # Estado DECLARADO do motor: o último engine_start/engine_stop na trilha,
+    # o que quer que tenha acontecido por último — nunca a idade de um evento
+    # qualquer (achado em 25/08/2026: "ligado há Xmin" e o farol "PARADO"
+    # discordando entre si, porque cada um usava uma fonte diferente).
+    start_ts = (feed.ultimo_engine_start or {}).get("ts")
+    stop_ts = (feed.ultimo_engine_stop or {}).get("ts")
+    motor_ligado = bool(start_ts) and (not stop_ts or start_ts > stop_ts)
+    amb = (feed.ultimo_engine_start or {}).get("environment", "?")
+
+    seg_evento = None
     if feed.ultimo_evento_ts:
         try:
             dt = datetime.fromisoformat(feed.ultimo_evento_ts.replace("Z", "+00:00"))
-            seg = (agora - dt).total_seconds()
+            seg_evento = (agora - dt).total_seconds()
         except ValueError:
             pass
-    if seg is None:
-        status = Text("○ SEM DADOS", style="bold dim")
-    elif seg < 90:
-        status = Text("● LIGADO", style="bold green")
-    elif seg < 300:
-        status = Text(f"● SEM NOVIDADE HÁ {idade_evento}", style="bold yellow")
-    else:
-        status = Text(f"○ PARECE PARADO (sem eventos há {idade_evento})", style="bold red")
 
-    amb = (feed.ultimo_engine_start or {}).get("environment", "?")
-    ligou_ha = _idade((feed.ultimo_engine_start or {}).get("ts"), agora) if feed.ultimo_engine_start else "?"
+    if falha_coleta:
+        # O MONITOR não conseguiu ler a exchange agora — não diz nada sobre o
+        # motor em si (ele é um processo à parte). Nunca reportar PARADO/LIGADO
+        # com base em dado que não foi coletado de verdade.
+        status = Text(f"○ CARREGANDO (falha lendo a exchange: {falha_coleta[:60]})", style="bold grey62")
+    elif motor_ligado:
+        if seg_evento is not None and seg_evento >= 300:
+            # Motor nunca auditou um engine_stop, mas também não escreve nada
+            # na trilha há minutos — pode ter travado/caído sem deixar rastro
+            # (o mesmo risco de "silêncio não é sucesso" já documentado no
+            # CLAUDE.md). Continua contado como ligado (é o que a trilha diz),
+            # mas com aviso em vez do verde comum.
+            status = Text(f"● LIGADO (sem eventos há {_idade(feed.ultimo_evento_ts, agora)} — pode ter travado)",
+                          style="bold yellow")
+        else:
+            status = Text("● LIGADO", style="bold green")
+    else:
+        status = Text("○ PARADO", style="bold red")
+
+    if motor_ligado:
+        estado_txt = f"ligado há: {_idade(start_ts, agora)}"
+    elif stop_ts:
+        estado_txt = f"desligado há: {_idade(stop_ts, agora)}"
+    else:
+        estado_txt = "estado: ?"
 
     ks_txt = Text("livre", style="green") if not kill.get("halted") else Text(
         f"TRAVADO ({kill.get('reason','')})", style="bold red")
@@ -288,7 +373,7 @@ def _painel_cabecalho(feed: Feed, saldo: dict, kill: dict, cooldowns: dict, agor
 
     linha1 = Text()
     linha1.append_text(status)
-    linha1.append(f"   ambiente: {amb}   ligado há: {ligou_ha}   ")
+    linha1.append(f"   ambiente: {amb}   {estado_txt}   ")
     linha1.append("kill switch: ")
     linha1.append_text(ks_txt)
     linha1.append("   cooldown: ")
@@ -304,11 +389,38 @@ def _painel_cabecalho(feed: Feed, saldo: dict, kill: dict, cooldowns: dict, agor
     return Panel(Group(linha1, linha2), title="Bitget Auto Trader — monitor ao vivo", border_style="cyan")
 
 
+def _resultado_em(nivel, entrada, contratos, side: str) -> float | None:
+    """Quanto ENTRA (positivo) ou SAI (negativo) da conta se o preço encostar
+    em `nivel`, medido desde a entrada.
+
+    É a mesma informação que "Stop: 79.544,59" já dava, traduzida pra unidade
+    em que a pessoa de fato decide. Um preço só vira risco depois de uma conta
+    de cabeça com o tamanho da posição — e essa conta muda por símbolo (0,0009
+    BTC e 17 XRP não doem igual), então ninguém faz de relance.
+
+    Em SHORT o sinal inverte: preço menor que a entrada é lucro. NÃO desconta
+    a taxa da corretora (~0,06% por perna) — é aproximação de propósito, o que
+    importa aqui é a ordem de grandeza."""
+    if not nivel or not entrada or not contratos:
+        return None
+    direcao = 1.0 if side == "long" else -1.0
+    return (float(nivel) - float(entrada)) * float(contratos) * direcao
+
+
+def _celula_nivel(nivel, entrada, contratos, side: str) -> Text:
+    """Preço do stop/alvo com a consequência em USDT colada do lado."""
+    celula = Text(_fmt_preco(nivel))
+    resultado = _resultado_em(nivel, entrada, contratos, side)
+    if resultado is not None:
+        celula.append(f"  {_fmt_usd(resultado)}", style="green" if resultado >= 0 else "red")
+    return celula
+
+
 def _tabela_simbolos(symbols: list[str], precos: dict, posicoes: dict, protecoes: dict,
                       feed: Feed, cfg_leverage: int) -> Table:
     t = Table(expand=True, border_style="grey37")
     for col, justify in (("Símb.", "left"), ("Cotação", "right"), ("Posição", "center"),
-                         ("Entrada", "right"), ("Stop", "right"), ("Alvo", "right"),
+                         ("Entrada", "right"), ("Stop → perde", "right"), ("Alvo → ganha", "right"),
                          ("Progresso (stop→alvo)", "left"), ("Alav.", "center"),
                          ("Trailing", "center"), ("uPnL", "right"), ("Sinal / status", "left")):
         t.add_column(col, justify=justify)
@@ -340,7 +452,7 @@ def _tabela_simbolos(symbols: list[str], precos: dict, posicoes: dict, protecoes
                              style="green" if (upnl or 0) >= 0 else "red")
             perfil = (prot or {}).get("profile") or "?"
             status = Text(f"aberta ({perfil})", style="dim")
-            gauge = _gauge(preco, stop, alvo, side)
+            gauge = Gauge(preco, stop, alvo, side)
         else:
             pill = Text(" — ", style="dim")
             entrada = stop = alvo = None
@@ -360,9 +472,18 @@ def _tabela_simbolos(symbols: list[str], precos: dict, posicoes: dict, protecoes
                 else:
                     status = Text(f"vetado: {motivo}"[:48], style="yellow")
 
+        # Tamanho real da posição: `contracts` vem da exchange; `size` do
+        # arquivo de proteção é o fallback (posição rastreada mas ausente da
+        # leitura deste ciclo). Sem ele a conta em USDT não sai, e a célula
+        # degrada sozinha pro preço puro, como era antes.
+        contratos = (pos or {}).get("contracts") or (prot or {}).get("size") or 0
+        lado = (pos or {}).get("side", "long")
+
         t.add_row(
-            curto, _fmt_preco(preco), pill, _fmt_preco(entrada), _fmt_preco(stop),
-            _fmt_preco(alvo), gauge, alav, trailing_txt, upnl_txt, status,
+            curto, _fmt_preco(preco), pill, _fmt_preco(entrada),
+            _celula_nivel(stop, entrada, contratos, lado),
+            _celula_nivel(alvo, entrada, contratos, lado),
+            gauge, alav, trailing_txt, upnl_txt, status,
         )
     return t
 
@@ -409,6 +530,13 @@ def render(symbols: list[str], client: BitgetClient, cfg: dict, feed: Feed) -> G
 
     feed.atualiza(protecoes)
 
+    falha_coleta = None
+    if erro_posicoes or erro_saldo:
+        falha_coleta = "; ".join(m for m in (erro_posicoes, erro_saldo) if m)
+        feed.registra_falha_coleta(falha_coleta, agora)
+    else:
+        feed.registra_coleta_ok()
+
     try:
         kill = json.loads(KILL_SWITCH_PATH.read_text(encoding="utf-8")) if KILL_SWITCH_PATH.exists() else {}
     except (OSError, json.JSONDecodeError):
@@ -421,7 +549,7 @@ def render(symbols: list[str], client: BitgetClient, cfg: dict, feed: Feed) -> G
     cfg_leverage = ((cfg.get("per_trade") or {}).get("max_leverage")) or "?"
 
     partes = [
-        _painel_cabecalho(feed, saldo, kill, cooldowns, agora),
+        _painel_cabecalho(feed, saldo, kill, cooldowns, agora, falha_coleta),
         _tabela_simbolos(symbols, precos, posicoes, protecoes, feed, cfg_leverage),
         _painel_atividade(feed, agora),
     ]
@@ -432,7 +560,11 @@ def render(symbols: list[str], client: BitgetClient, cfg: dict, feed: Feed) -> G
         avisos.append(f"[red]falha lendo saldo: {erro_saldo}[/]")
     if avisos:
         partes.append(Panel(Text.from_markup("\n".join(avisos)), border_style="red"))
-    partes.append(Align.center(Text("Ctrl+C pra sair — este monitor é só leitura, não mexe no motor.", style="dim")))
+    partes.append(Align.center(Text(
+        "Ctrl+C pra sair — este monitor é só leitura, não mexe no motor.", style="dim")))
+    partes.append(Align.center(Text(
+        f"Criado por Wonder BOAT | WonderHUB.AI — monitor v{MONITOR_VERSION} · motor auto trader AI",
+        style="dim")))
     return Group(*partes)
 
 

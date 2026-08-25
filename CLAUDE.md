@@ -1,5 +1,73 @@
 # CLAUDE.md — Bitget Auto Trader (CLONE de 2026-08-20 — MOTOR OPERACIONAL, 5 SÍMBOLOS, 2 BUGS REAIS CORRIGIDOS AO VIVO, 1 PENDENTE)
 
+> ## ✅ SESSÃO 25/08/2026 (madrugada) — observabilidade: dois monitores de terminal, risco em USDT no painel
+>
+> **Nada do motor mudou nesta sessão** — nem risco, nem execução, nem
+> estratégia. Só observabilidade. Os dois painéis são processos INDEPENDENTES
+> e SÓ LEITURA: auditado por varredura no fonte, nenhum `create_order`,
+> `cancel_*`, `move_stop*`, `set_leverage` nem escrita em `state/`. A
+> superfície inteira contra a exchange são três chamadas de leitura
+> (`fetch_open_positions`, `fetch_balance_usdt`, `fetch_ticker`).
+>
+> ### `monitor.py` — o que mudou
+>
+> - **Colunas `Stop → perde` e `Alvo → ganha`**: o preço passou a vir com o
+>   resultado em USDT colado (`79.544,59  -1,12`). Motivo: preço sozinho só
+>   vira risco depois de uma conta de cabeça com o tamanho da posição, e essa
+>   conta muda por símbolo — 0,0009 BTC e 17 XRP não doem igual, então ninguém
+>   faz de relance. `_resultado_em()` isola a aritmética: `(nível − entrada) ×
+>   contratos`, com o sinal invertido em short; devolve `None` se faltar
+>   qualquer parcela, e aí a célula degrada sozinha pro preço puro (símbolo sem
+>   posição, ou `contracts` ausente na resposta da exchange — nesse caso cai no
+>   `size` do arquivo de proteção). **Não desconta a taxa** (~0,06%/perna): é
+>   dimensionamento de risco, não conciliação de extrato.
+> - **Barra de progresso proporcional à coluna** (`class Gauge`, substituiu
+>   `_gauge()`). Eram 10 blocos fixos enquanto o cabeçalho "Progresso
+>   (stop→alvo)" forçava a coluna a 21 caracteres — sobrava um buraco morto de
+>   7 colunas em toda linha, numa tabela de 11 colunas que já disputa cada
+>   caractere. Um `Text` não tem como saber quanto espaço recebeu; um
+>   renderable tem (`options.max_width` em `__rich_console__`, mais
+>   `__rich_measure__` pra tabela dimensionar a coluna).
+>   **Dois tetos distintos, e a distinção é o achado:** `GAUGE_MAX_ANUNCIADO
+>   = 21` é o que a tabela enxerga — com `expand=True` o rich reparte a folga
+>   de largura em proporção ao máximo de cada coluna, e a primeira tentativa
+>   (anunciar 40) fez esta coluna sugar a folga da tabela inteira e espremer
+>   Cotação/Stop/Alvo; `GAUGE_MAX_BLOCOS = 60` é o teto de DESENHO, pra barra
+>   acompanhar sem deixar vazio se a coluna vier maior mesmo assim. Piso de 3
+>   blocos porque abaixo disso o `%` era cortado — a barra é decoração, o
+>   número é o dado.
+> - Rodapé: hash do commit trocado por `motor auto trader AI` (pedido do
+>   Lucas). `_versao_motor()` e o `import subprocess` saíram junto — rodavam um
+>   `git rev-parse` em subprocesso no arranque que não alimenta mais nada.
+>
+> Largura ≥158 colunas dá uma linha por símbolo; abaixo disso as células de
+> Stop/Alvo quebram em duas linhas (preço em cima, USDT embaixo). Legível, mas
+> dobra a altura da tabela.
+>
+> ### `monitor_pro.py` — arquivo novo
+>
+> Painel "pit wall" separado, para quem vai deixar a tela aberta o dia inteiro:
+> equity em dígitos grandes com sparkline da sessão, PnL do dia com placar W/L
+> e profit factor, exposição por símbolo em barras, trace de preço, régua
+> `STOP ◄──► ALVO` com marcador da posição, feed "race control" com hora exata.
+> O `monitor.py` simples **continua existindo e intocado** — é a checagem
+> rápida, e o fallback quando a janela é pequena demais (o pro exige 96x18 e
+> recusa abrir abaixo disso, em vez de desenhar algo ilegível).
+>
+> Regra de cor inegociável dele: **preço e Δ24h são pintados pelo MERCADO**
+> (subiu = verde, sempre), **uPnL é pintado pela POSIÇÃO**. Num short as duas
+> divergem de propósito — pintar a sparkline de um short pela perspectiva da
+> posição faz a tela mentir pro olho treinado.
+>
+> ### Pendência de documentação (não mexida aqui)
+>
+> A seção `## PRÓXIMA AÇÃO (ler antes de qualquer outra coisa)` deste arquivo
+> ainda é a herdada do clone da Bybit (20/08) e diz **"ESTE PROJETO ESTÁ
+> PAUSADO"**. Está errada pro Bitget: o motor aqui opera com dinheiro real
+> desde 22/08. Quem ler o arquivo de cima pra baixo bate primeiro no bloco de
+> sessão correto, mas a seção segue contradizendo o estado real — vale
+> reescrever numa próxima passada.
+
 > ## ✅ SESSÃO 24-25/08/2026 — primeiros trades reais, 2 bugs de fechamento/trailing achados e corrigidos, universo expandido pra 5 símbolos, saga da alavancagem
 >
 > Continuação direta do primeiro boot de 20/08. O motor foi religado várias

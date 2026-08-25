@@ -116,6 +116,8 @@ Projeto Auto-trader/
 │   ├── engine.py                  # loop principal
 │   └── logger.py                  # console + trilha de auditoria JSONL
 ├── supervisor.py                # roda main.py com restart automático em crash (recomendado p/ produção)
+├── monitor.py                   # painel ao vivo no terminal — SÓ LEITURA, processo à parte
+├── monitor_pro.py               # painel "pit wall" denso — SÓ LEITURA, pra deixar aberto o dia inteiro
 ├── mcp_server.py                # servidor MCP read-only (Fase 4)
 ├── CLAUDE.md                    # handoff vivo — estado exato, decisões, bugs
 ├── PASSO-A-PASSO.md             # guia operacional passo a passo (histórico — ver CLAUDE.md pro estado atual)
@@ -179,6 +181,70 @@ pra um modo que não existe.
 em caso de crash (nunca em parada manual — Ctrl+C encerra os dois juntos), com
 backoff exponencial e um teto de tentativas por janela. Recomendado como forma
 padrão de rodar em produção; `main.py` direto continua válido pra teste manual.
+
+## Acompanhar ao vivo (monitor)
+
+Dois painéis de terminal, os dois **só leitura**: nunca criam, cancelam ou
+modificam ordem, nunca escrevem em `state/`. Rodam em processo SEPARADO, em
+paralelo ao motor — fechar o monitor não afeta o robô, e o robô não precisa do
+monitor pra nada.
+
+```bash
+# painel simples — checagem rápida, cabe em qualquer terminal
+.venv\Scripts\python.exe monitor.py
+
+# painel "pit wall" — denso, pra deixar aberto o dia inteiro (mínimo 96x18)
+.venv\Scripts\python.exe monitor_pro.py
+
+# dados falsos, sem rede e sem credencial (só o pro tem)
+.venv\Scripts\python.exe monitor_pro.py --demo
+```
+
+Os dois reescrevem a tela no lugar (buffer alternado do terminal, como `htop`)
+— nunca acumulam histórico pra rolar. Fontes: a exchange ao vivo
+(cotação/posição/saldo), `state/spot_protections.json` (stop/alvo/trailing),
+`state/kill_switch_state.json`, `state/cooldown_state.json` e
+`logs/audit.jsonl` (lido inteiro uma vez no arranque, depois só as linhas
+novas, por `seek` no offset anterior).
+
+### `monitor.py` — as colunas
+
+| Coluna | O que é |
+|---|---|
+| Cotação | preço agora (`markPrice` da posição; ticker quando não há posição) |
+| Entrada | preço em que o robô entrou |
+| **Stop → perde** | preço do stop **e o resultado em USDT** se ele for atingido |
+| **Alvo → ganha** | preço do alvo **e o resultado em USDT** se ele for atingido |
+| Progresso (stop→alvo) | barra do stop (0%) até o alvo (100%), dimensionada à largura da coluna |
+| Alav. | alavancagem real da posição (`cfg: Nx` = sem posição, valor do YAML) |
+| Trailing | quantas vezes o stop já subiu NESTA posição (zera em posição nova) |
+| uPnL | resultado não realizado, em USDT e em % do nocional |
+| Sinal / status | posição aberta, ou o motivo do último veto |
+
+O valor em USDT das colunas Stop/Alvo é `(nível − entrada) × contratos`, com o
+sinal invertido em short. **Não desconta a taxa** da corretora (~0,06% por
+perna): serve pra dimensionar risco de relance, não pra conciliar extrato.
+
+Largura recomendada: **≥158 colunas** dá uma linha por símbolo. Abaixo disso as
+células de Stop/Alvo quebram em duas linhas (preço em cima, USDT embaixo) —
+continua legível, só ocupa o dobro de altura.
+
+### `monitor_pro.py` — pit wall
+
+Mesmo dado, densidade muito maior: equity em dígitos grandes com sparkline da
+sessão, PnL do dia com placar W/L e profit factor, exposição por símbolo em
+barras, trace de preço por símbolo, régua `STOP ◄──► ALVO` com marcador da
+posição, e um feed "race control" com hora exata de cada evento.
+
+Cor segue a semântica de painel de tempos de F1: **roxo** = recorde da sessão
+deste monitor, verde = a favor, amarelo = atenção, vermelho = perigo. Uma regra
+que vale saber pra não ler errado: **preço e Δ24h são pintados pelo MERCADO**
+(subiu = verde, sempre), **uPnL é pintado pela POSIÇÃO** — num short as duas
+divergem de propósito.
+
+Exige no mínimo 96x18; abaixo disso ele recusa abrir e manda usar o
+`monitor.py`, em vez de desenhar algo ilegível.
+
 
 ## Camada de risco (`config/risk_config.yaml`)
 
