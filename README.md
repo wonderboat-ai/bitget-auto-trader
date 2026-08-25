@@ -6,11 +6,14 @@
 > como clone completo do `wonderboat-ai/bybit-auto-trader` (código +
 > histórico). **O port está feito**: `src/exchange/bitget_client.py`
 > substitui o client da Bybit, `engine.py`/`executor.py` foram adaptados pro
-> modelo de proteção da Bitget, e a suíte de testes foi reescrita — 188/188
-> verde. O motor já ligou `--live` uma vez contra a conta real (20/08, ver
-> `CLAUDE.md`) e está parado no momento. Boa parte do texto abaixo (arquitetura,
-> camadas, MCP) é idêntica à do projeto original por design — a mudança real
-> foi só em COMO o sistema fala com a exchange, não na filosofia de risco.
+> modelo de proteção da Bitget, e a suíte de testes foi reescrita — 194/194
+> verde. O motor **já operou ao vivo com dinheiro real** (desde 22/08/2026),
+> abrindo posições de verdade em BTC/ETH/SOL/BNB/XRP — ver `CLAUDE.md` pro
+> estado exato agora, incluindo 2 bugs reais de produção achados e corrigidos
+> ao vivo (fechamento fantasma + trailing travado, sessão 24-25/08). Boa parte
+> do texto abaixo (arquitetura, camadas, MCP) é idêntica à do projeto original
+> por design — a mudança real foi só em COMO o sistema fala com a exchange,
+> não na filosofia de risco.
 >
 > **Motivo da migração**: a conta Bybit original caiu num conflito de KYC
 > (possível fraude de identidade — CPF do Lucas associado a outro e-mail) e,
@@ -39,19 +42,24 @@ de risco** e supervisão humana. Arquitetura em camadas: o motor de decisão
 **propõe** sinais; a camada de risco tem **poder de veto absoluto** e calcula
 o sizing; o executor só envia ordens já aprovadas.
 
-> **Fase atual:** estratégia determinística (sem LLM), perp, mainnet — a
-> MESMA configuração de risco usada por último na Bybit (`config/risk_config.yaml`
-> não foi alterada no port): `market.type: "perp"`, alavancagem 2x, teto de
-> capital 50% do equity por trade, cooldown 30/60/1440min, só o perfil
-> `swing` (4h) ativo — o perfil de 15m (`daytrade`) segue desligado pela
-> mesma razão estrutural encontrada na Bybit (fee/R alto demais em stops
-> apertados). O Claude entra na geração de sinal só na Fase 3.
+> **Fase atual:** estratégia determinística (sem LLM), perp, mainnet —
+> `config/risk_config.yaml` ajustado nesta sessão (24-25/08): `market.type:
+> "perp"`, alavancagem 2x (**best-effort** — a Bitget não garante o valor
+> pedido pela API em símbolo com estado residual; ver `CLAUDE.md`), teto de
+> capital 50% do equity por trade, até 5 posições simultâneas, cooldown
+> 30/60/1440min, universo de 5 símbolos (BTC/ETH/SOL/BNB/XRP — MNT não existe
+> como perpétuo na Bitget), só o perfil `swing` (4h) ativo — o perfil de 15m
+> (`daytrade`) segue desligado pela mesma razão estrutural encontrada na
+> Bybit (fee/R alto demais em stops apertados). O Claude entra na geração de
+> sinal só na Fase 3.
 >
-> **Motor ligado uma vez ao vivo em 20/08/2026** (~16min, mainnet, zero
-> trades — perfil de 4h não gerou sinal na janela), parado limpo a pedido do
-> Lucas. Ver `CLAUDE.md` pro estado exato agora. Comando "trader status"
-> (skill em `.claude/skills/trader-status/`) sempre responde o status atual
-> e nunca liga o motor sozinho — só entrega o comando pro Lucas rodar.
+> **Motor operacional desde 22/08/2026**, com trades reais em dinheiro real
+> — 2 bugs de produção achados e corrigidos ao vivo nesta janela (fechamento
+> fantasma por falha de reconfirmação de posição perp, trailing permanentemente
+> travado por endpoint errado). Ver `CLAUDE.md` pro estado exato agora.
+> Comando "trader status" (skill em `.claude/skills/trader-status/`) sempre
+> responde o status atual e nunca liga o motor sozinho — só entrega o comando
+> pro Lucas rodar.
 >
 > **Resultado da MESMA estratégia na Bybit (22 dias, 53 trades reais,
 > 28/07→19/08):** +2,59 USDT bruto / **−0,36 USDT líquido** de fee, win rate
@@ -179,9 +187,9 @@ padrão de rodar em produção; `main.py` direto continua válido pra teste manu
 | `market.type` | `"perp"` | `"perp"` (derivativos, long+short) ou `"spot"` (à vista); em spot, short é vetado e alavancagem forçada a 1 |
 | `per_trade.risk_pct` | 0.5% | risco por trade; define o sizing pela distância do stop |
 | `per_trade.require_stop_loss` | true | sem stop, o trade é vetado |
-| `per_trade.max_leverage` | 2x | teto de alavancagem (irrelevante em spot) — `min(max_leverage, necessária)`, nunca forçado |
+| `per_trade.max_leverage` | 2x | teto de alavancagem (irrelevante em spot) — `min(max_leverage, necessária)`, nunca forçado. **Best-effort na Bitget**: a API `set_leverage` responde sucesso mesmo sem aplicar em símbolo com estado residual (ver `CLAUDE.md`) — garantia real só pela UI da exchange |
 | `per_trade.max_notional_pct_equity` | 50% | teto de capital por trade individual (clampa, nunca veta) |
-| `portfolio.max_open_positions` | 3 | nº máx. de posições simultâneas |
+| `portfolio.max_open_positions` | 5 | nº máx. de posições simultâneas |
 | `portfolio.max_total_exposure_mult` | 2.0 | exposição nocional máx. (× capital) |
 | `drawdown.max_daily_drawdown_pct` | 3% | dispara **kill switch** (trava entradas) |
 | `drawdown.max_total_drawdown_pct` | 15% | parada total |
@@ -377,13 +385,18 @@ verdade sobre o que fechou; `CLAUDE.md` tem o estado exato do dia. Resumo:
   fee, contra os ~27% do perfil de 15m. Diagnóstico completo em `CLAUDE.md`.
   **(o bloco acima é histórico da Bybit — a operação parou ali por KYC, não
   por decisão de estratégia.)**
-- **Fase 5, continuação na Bitget (20/08/2026)** — port do código concluído
-  (`bitget_client.py` + `engine.py`/`executor.py` adaptados, suíte 188/188
-  verde), **mesma configuração de risco/estratégia da Bybit**, sem alteração.
-  Primeiro `--live` real rodou ~16min no mesmo dia, zero trades (perfil
-  swing/4h não gerou sinal na janela), parado limpo a pedido do Lucas — zero
-  eventos críticos. Skill `.claude/skills/trader-status/` cobre a checagem de
-  rotina (nunca liga o motor sozinha). Ver `CLAUDE.md` pro estado exato agora.
+- **Fase 5, continuação na Bitget (20/08/2026 → hoje)** — port do código
+  concluído (`bitget_client.py` + `engine.py`/`executor.py` adaptados).
+  Primeiro `--live` real rodou ~16min em 20/08, zero trades. **Trades reais
+  começaram em 22/08/2026** — expuseram 2 bugs de produção genuínos
+  (fechamento fantasma de posição perp + trailing permanentemente travado),
+  os dois achados e corrigidos ao vivo na sessão de 24-25/08, com suíte
+  crescendo pra 194/194 verde. Universo expandido pra 5 símbolos
+  (BTC/ETH/SOL/BNB/XRP) e um achado de que a alavancagem real da Bitget não
+  é controlável de forma confiável via API (`set_leverage` retorna sucesso
+  sem aplicar, em certas condições). Skill `.claude/skills/trader-status/`
+  cobre a checagem de rotina (nunca liga o motor sozinha). Ver `CLAUDE.md`
+  pro estado exato agora.
 - **Fase 6** — expansão (universo completo, ranking, infra 24/7): o que está
   descrito abaixo é histórico da operação na Bybit (PC2, watchdog agendado,
   dossiê) e **ainda não foi replicado nesta pasta** — hoje a supervisão é só

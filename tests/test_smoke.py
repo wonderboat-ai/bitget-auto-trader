@@ -1609,6 +1609,10 @@ class FakePerpClose:
     is_testnet = True
     ORDER_RESPONSES: dict = {}
     CLOSE_FILL: dict | None = None
+    # Default None = "tpsl não existe mais" (a exchange já cancelou sozinha),
+    # o sinal correto pra deixar a reconciliação seguir pro caminho normal de
+    # confirmação de fechamento nos testes que simulam um fechamento REAL.
+    TPSL_RESPONSE: dict | None = None
 
     def __init__(self, *a, **k):
         self.calls = []
@@ -1623,10 +1627,17 @@ class FakePerpClose:
         self.calls.append(("fetch_last_close_fill", symbol, since_ms, side))
         return type(self).CLOSE_FILL
 
+    def fetch_position_tpsl(self, symbol):
+        self.calls.append(("fetch_position_tpsl", symbol))
+        if isinstance(type(self).TPSL_RESPONSE, Exception):
+            raise type(self).TPSL_RESPONSE
+        return type(self).TPSL_RESPONSE
+
 
 def _reset_fake_perp_close():
     FakePerpClose.ORDER_RESPONSES = {}
     FakePerpClose.CLOSE_FILL = None
+    FakePerpClose.TPSL_RESPONSE = None
 
 
 # 30a. tpsl confirma fechamento perto do STOP -> reason=stop_loss, fill REAL
@@ -1726,6 +1737,58 @@ ok("perp: tpsl cancelada pela exchange -> confirma via fetch_last_close_fill (2a
    and tc30d[0]["exit_price_source"] == "close_trade_fill"
    and tc30d[0]["reason"] == "take_profit",  # 0.549 mais perto de 0.55 que de 0.45
    str(tc30d))
+
+# 30d2. reconfirmação por fonte independente (achado 22/08/2026, 1o trade real
+# nesta exchange): fetch_open_positions deixou de listar uma posição
+# genuinamente aberta por 1 ciclo, e o codigo antigo fabricava um
+# trade_closed falso. A tpsl ainda PENDENTE e evidencia independente de que a
+# posicao segue aberta -> _check_perp_exits deve adiar, nunca fechar.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("DEFER/USDT:USDT", entry_price=100.0, take_profit=110.0,
+                                stop_price=95.0, size=1.0, stop_id="tpsl-30d2", tp_id=None)
+FakePerpClose.TPSL_RESPONSE = {"id": "tpsl-30d2", "stop_trigger": 95.0,
+                               "tp_trigger": 110.0, "status": "pending"}
+eng30d2 = engine_mod.Engine(dry_run=False)
+eng30d2.market_type = "perp"
+eng30d2._open_symbols = set()  # sumiu de _open_symbols, mas a tpsl segue pendente
+eng30d2._check_perp_exits()
+ev30d2 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc30d2 = [e for e in ev30d2 if e["event"] == "trade_closed" and e["symbol"] == "DEFER/USDT:USDT"]
+ok("perp: tpsl ainda pendente -> NAO fabrica trade_closed (adia pro proximo ciclo)",
+   len(tc30d2) == 0, str(tc30d2))
+defer30d2 = [e for e in ev30d2 if e["event"] == "perp_close_reconcile_deferred"
+             and e["symbol"] == "DEFER/USDT:USDT"]
+ok("perp: adiamento auditado com reason=tpsl_still_pending",
+   len(defer30d2) == 1 and defer30d2[0]["reason"] == "tpsl_still_pending", str(defer30d2))
+ok("perp: protecao PRESERVADA intacta (nunca foi limpa)",
+   "DEFER/USDT:USDT" in protection_state.load())
+protection_state.clear_protection("DEFER/USDT:USDT")
+
+# 30d3. falha na PRÓPRIA reconfirmação (erro de rede) tambem adia -- nunca
+# declara fechamento sob incerteza, mesma filosofia do rearm de stop (bug #29)
+# e do fechamento spot (bugs #27/#36).
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("DEFERR/USDT:USDT", entry_price=50.0, take_profit=55.0,
+                                stop_price=45.0, size=2.0, stop_id="tpsl-30d3", tp_id=None)
+FakePerpClose.TPSL_RESPONSE = RuntimeError("timeout simulado")
+eng30d3 = engine_mod.Engine(dry_run=False)
+eng30d3.market_type = "perp"
+eng30d3._open_symbols = set()
+eng30d3._check_perp_exits()
+ev30d3 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc30d3 = [e for e in ev30d3 if e["event"] == "trade_closed" and e["symbol"] == "DEFERR/USDT:USDT"]
+ok("perp: falha ao reconfirmar tpsl -> NAO fabrica trade_closed (adia por precaucao)",
+   len(tc30d3) == 0, str(tc30d3))
+defer30d3 = [e for e in ev30d3 if e["event"] == "perp_close_reconcile_deferred"
+             and e["symbol"] == "DEFERR/USDT:USDT"]
+ok("perp: adiamento por falha auditado com reason=tpsl_check_failed",
+   len(defer30d3) == 1 and defer30d3[0]["reason"] == "tpsl_check_failed", str(defer30d3))
+ok("perp: protecao PRESERVADA mesmo com a reconfirmacao falhando",
+   "DEFERR/USDT:USDT" in protection_state.load())
+protection_state.clear_protection("DEFERR/USDT:USDT")
+_reset_fake_perp_close()
 
 # 30e. backfill na primeira vez que uma posição perp é vista sem registro em
 # protection_state (cobre posição real aberta ANTES do fix existir).
@@ -1910,6 +1973,7 @@ class FakePerpTrailing(FakePerpClose):
 def _reset_fake_perp_trailing():
     FakePerpTrailing.ORDER_RESPONSES = {}
     FakePerpTrailing.CLOSE_FILL = None
+    FakePerpTrailing.TPSL_RESPONSE = None
     FakePerpTrailing.MOVE_RESPONSES = []
 
 
@@ -1931,10 +1995,8 @@ prot31a = {"entry_price": 100.0, "take_profit": 130.0, "stop_price": 95.0,
           "size": 2.0, "stop_id": "tpsl-31a", "tp_id": None, "side": "long",
           "profile": "daytrade", "trailing": True, "trail_distance": 5.0,
           "peak_price": 100.0}
-FakePerpTrailing.ORDER_RESPONSES = {
-    "tpsl-31a": {"id": "tpsl-31a", "status": "open", "filled": 0.0,
-                "triggerPrice": "95.0"},
-}
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-31a", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
 eng31a = _eng31()
 eng31a._update_perp_trailing_stop("BTC/USDT:USDT", prot31a, 110.0)
 ok("perp trailing LONG: move_stop_loss chamado no preco certo (peak-trail = 110-5=105)",
@@ -1995,10 +2057,8 @@ prot31d = {"entry_price": 100.0, "take_profit": 70.0, "stop_price": 105.0,
           "size": 3.0, "stop_id": "tpsl-31d", "tp_id": None, "side": "short",
           "profile": "daytrade", "trailing": True, "trail_distance": 5.0,
           "peak_price": 100.0}
-FakePerpTrailing.ORDER_RESPONSES = {
-    "tpsl-31d": {"id": "tpsl-31d", "status": "open", "filled": 0.0,
-                "triggerPrice": "105.0"},
-}
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-31d", "stop_trigger": 105.0,
+                                  "tp_trigger": None, "status": "pending"}
 eng31d = _eng31()
 eng31d._update_perp_trailing_stop("XRP/USDT:USDT", prot31d, 90.0)
 ok("perp trailing SHORT: move_stop_loss chamado no preco certo (fundo+trail = 90+5=95)",
@@ -2018,10 +2078,8 @@ prot31e = {"entry_price": 100.0, "take_profit": 140.0, "stop_price": 95.0,  # ar
           "size": 2.0, "stop_id": "tpsl-31e", "tp_id": None, "side": "long",
           "profile": "daytrade", "trailing": True, "trail_distance": 5.0,
           "peak_price": 100.0}
-FakePerpTrailing.ORDER_RESPONSES = {
-    "tpsl-31e": {"id": "tpsl-31e", "status": "open", "filled": 0.0,
-                "triggerPrice": "98.0"},  # exchange real ja estava em 98
-}
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-31e", "stop_trigger": 98.0,
+                                  "tp_trigger": None, "status": "pending"}  # exchange real ja estava em 98
 eng31e = _eng31()
 eng31e._update_perp_trailing_stop("DOGE/USDT:USDT", prot31e, 110.0)
 ev31e = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
@@ -2036,10 +2094,7 @@ prot31f = {"entry_price": 100.0, "take_profit": 130.0, "stop_price": 95.0,
           "size": 2.0, "stop_id": "tpsl-31f", "tp_id": None, "side": "long",
           "profile": "daytrade", "trailing": True, "trail_distance": 5.0,
           "peak_price": 100.0}
-FakePerpTrailing.ORDER_RESPONSES = {
-    "tpsl-31f": {"id": "tpsl-31f", "status": "closed", "filled": 2.0,
-                "average": 94.9},
-}
+FakePerpTrailing.TPSL_RESPONSE = None  # ja disparou -- a exchange nao tem mais candidato
 eng31f = _eng31()
 eng31f._update_perp_trailing_stop("ADA/USDT:USDT", prot31f, 110.0)
 ok("perp trailing: stop ja fechado (confirmado) -> nenhum move tentado",
@@ -2055,9 +2110,7 @@ prot31f2 = {"entry_price": 100.0, "take_profit": 130.0, "stop_price": 95.0,
            "size": 2.0, "stop_id": "tpsl-31f2", "tp_id": None, "side": "long",
            "profile": "daytrade", "trailing": True, "trail_distance": 5.0,
            "peak_price": 100.0}
-FakePerpTrailing.ORDER_RESPONSES = {
-    "tpsl-31f2": {"id": "tpsl-31f2", "status": "canceled", "filled": 0.0},
-}
+FakePerpTrailing.TPSL_RESPONSE = None  # cancelada pela exchange -- mesmo sinal que "ja disparou"
 eng31f2 = _eng31()
 eng31f2._update_perp_trailing_stop("BNB/USDT:USDT", prot31f2, 110.0)
 ok("perp trailing: tpsl ja CANCELADA pela exchange -> aborta sem tentar mover (nao vira erro perpetuo)",
@@ -2073,10 +2126,8 @@ prot31g = {"entry_price": 100.0, "take_profit": 130.0, "stop_price": 95.0,
           "size": 2.0, "stop_id": "tpsl-31g", "tp_id": None, "side": "long",
           "profile": "daytrade", "trailing": True, "trail_distance": 5.0,
           "peak_price": 100.0}
-FakePerpTrailing.ORDER_RESPONSES = {
-    "tpsl-31g": {"id": "tpsl-31g", "status": "open", "filled": 0.0,
-                "triggerPrice": "95.0"},
-}
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-31g", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
 protection_state.set_protection("LINK/USDT:USDT", entry_price=100.0, take_profit=130.0,
                                 stop_price=95.0, size=2.0, stop_id="tpsl-31g",
                                 tp_id=None, side="long", profile="daytrade",

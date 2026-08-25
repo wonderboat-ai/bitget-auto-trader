@@ -586,6 +586,36 @@ class Engine:
         for symbol in list(protections):
             if symbol in self._open_symbols:
                 continue
+            # Reconfirmação (achado 22/08/2026, 1º trade real nesta exchange):
+            # fetch_open_positions deixou de listar uma posição genuinamente
+            # aberta por 1 ciclo inteiro (lapso transitório do lado da Bitget,
+            # sem NENHUM erro correspondente na trilha) — sem isto, ausência em
+            # _open_symbols virava fechamento fabricado (trade_closed falso,
+            # pnl aproximado pelo stop_price) enquanto a posição real seguia
+            # intocada na exchange. A tpsl é uma fonte INDEPENDENTE de
+            # _open_symbols: a Bitget cancela ela sozinha quando a posição
+            # realmente zera (medido em 20/08 — gavetas vazias sem cancelar
+            # nada), então tpsl ainda pendente = posição ainda aberta, não
+            # importa o que _open_symbols diz neste ciclo específico. Falha na
+            # PRÓPRIA reconfirmação também adia (não força fechamento às
+            # cegas) — mesma filosofia de nunca fabricar estado sob incerteza
+            # já aplicada no rearm de stop (bug #29) e no fechamento spot
+            # (bugs #27/#36).
+            try:
+                tpsl_viva = self.client.fetch_position_tpsl(symbol)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Reconfirmação de tpsl falhou para %s (%s) — "
+                            "adiando a reconciliação por precaução.", symbol, exc)
+                audit("perp_close_reconcile_deferred", symbol=symbol,
+                      reason="tpsl_check_failed", error=str(exc))
+                continue
+            if tpsl_viva and tpsl_viva.get("status") == "pending":
+                log.info("Perp %s sumiu de _open_symbols mas a tpsl (%s) segue "
+                         "pendente — adiando a reconciliação pro próximo ciclo.",
+                         symbol, tpsl_viva.get("id"))
+                audit("perp_close_reconcile_deferred", symbol=symbol,
+                      reason="tpsl_still_pending", tpsl_id=tpsl_viva.get("id"))
+                continue
             try:
                 self._handle_perp_position_closed(symbol, protections[symbol])
             except Exception as exc:  # noqa: BLE001
@@ -715,26 +745,31 @@ class Engine:
         # processo caiu entre cancelar e persistir) — mover com base no
         # valor velho rebaixaria (long) ou subiria (short) uma proteção
         # real já melhor. Mesmo raciocínio do trailing spot (20/07).
+        #
+        # fetch_order(stop_id) NÃO SERVE aqui (achado 23/08/2026, 1º trailing
+        # real desta exchange — BTC preso em "adiado pro próximo ciclo" por 4
+        # ciclos seguidos): ordem tpsl não é consultável por esse endpoint na
+        # Bitget, pendente ou não — toda chamada devolve 25204 "Order does
+        # not exist". Não era lapso transitório, era endpoint errado: nunca
+        # teria sucesso. fetch_position_tpsl é a consulta certa (mesma troca
+        # já feita em _check_perp_exits nesta sessão): None = a tpsl não
+        # existe mais (disparou ou a exchange cancelou), dict = ainda viva,
+        # com o gatilho real.
         try:
-            real_stop = self.client.fetch_order(stop_id, symbol)
+            tpsl_viva = self.client.fetch_position_tpsl(symbol)
         except Exception as exc:  # noqa: BLE001
-            log.warning("Sem leitura do stop real de %s (%s) — trailing move "
+            log.warning("Sem leitura da tpsl real de %s (%s) — trailing move "
                         "adiado pro próximo ciclo", symbol, exc)
             return
-        status = real_stop.get("status")
-        if (status == "closed" and float(real_stop.get("filled") or 0) > 0) \
-                or status == "canceled":
+        if not tpsl_viva:
             # Já disparou, ou a exchange já cancelou a tpsl porque a posição
             # zerou — nos dois casos não é mais trabalho deste método; o
             # próximo ciclo de _check_perp_exits reconcilia via _open_symbols.
-            # O ramo "canceled" é específico da Bitget e não é detalhe: ela
-            # cancela a tpsl sozinha quando a posição fecha, e sem cobrir esse
-            # status o engine tentaria editar uma ordem inexistente a CADA
-            # ciclo, gerando erro perpétuo — o padrão dos 13.759
+            # Sem cobrir isto o engine tentaria editar uma ordem inexistente a
+            # CADA ciclo, gerando erro perpétuo — o padrão dos 13.759
             # `symbol_cycle_error` idênticos que este projeto já conhece.
             return
-        real_trigger = real_stop.get("triggerPrice") or real_stop.get("stopPrice") or \
-            (real_stop.get("info") or {}).get("triggerPrice")
+        real_trigger = tpsl_viva.get("stop_trigger")
         if real_trigger:
             real_trigger = float(real_trigger)
             stale = (side == "long" and real_trigger > cur_stop) or \

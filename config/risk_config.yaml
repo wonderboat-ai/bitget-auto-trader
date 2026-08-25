@@ -30,10 +30,40 @@ per_trade:
   risk_pct: 0.5            # 0.5% do capital por trade
   # Stop-loss é OBRIGATÓRIO. Sem stop, o trade é vetado.
   require_stop_loss: true
-  # Alavancagem máxima permitida por posição. BAIXADO de 3 para 2 em
-  # 28/07/2026, decisão explícita do Lucas ao religar perp/short ("2x") —
-  # o cálculo em risk_manager.evaluate() é min(max_leverage, necessária
-  # pelo notional/equity), então este valor é o TETO real.
+  # Alavancagem máxima permitida por posição. BAIXADO de 3 (efetivo — ver
+  # abaixo) para 2 em 25/08/2026, decisão explícita do Lucas, depois de uma
+  # investigação ao vivo (motor parado) que ele mesmo motivou.
+  #
+  # ACHADO CONFIRMADO POR TESTE DIRETO (25/08/2026): `set_leverage()` NÃO É
+  # CONFIÁVEL nesta exchange pra controlar a alavancagem de uma entrada. O
+  # `executor.py` chama a API antes de toda entrada (2 chamadas, uma por
+  # posSide), e ela SEMPRE responde `{"code": "00000", "msg": "success"}` —
+  # mas, testado explicitamente pedindo 7x numa posição BTC real já aberta,
+  # a alavancagem da posição NÃO mudou (permaneceu em 3x). A API aceita o
+  # pedido e mente sobre o resultado — sucesso na resposta não significa
+  # aplicação real, mesma classe de armadilha ("a sonda IMPRIMIA onde
+  # deveria VERIFICAR") já documentada neste projeto antes.
+  #
+  # Explicação do Lucas, que bate com o teste: em símbolo NUNCA operado
+  # nesta conta, a Bitget abre em 20x por padrão, independente do que a API
+  # pede (medido: ETH e BTC, primeiras entradas reais, ficaram 20x por
+  # horas apesar de `set_leverage(1)` chamado sem erro). Depois que a
+  # alavancagem de um símbolo é alterada (pela UI da Bitget, ou por uma
+  # chamada de API que "pegou"), entradas SEGUINTES no MESMO símbolo herdam
+  # esse valor — não o que a chamada daquele ciclo específico pediu. A
+  # entrada nova de BTC em 25/08 pediu 1x e abriu em 3x (o valor "grudado"
+  # de um teste manual anterior), confirmando o padrão.
+  #
+  # CONSEQUÊNCIA PRÁTICA: `max_leverage` aqui NÃO garante a alavancagem real
+  # de uma entrada nova — só define o TETO usado no SIZING (cálculo de
+  # `position_size`, que já é independente de alavancagem — risco em dólar
+  # nunca muda) e o valor PEDIDO à API (best-effort, pode não pegar). A
+  # única forma confirmada de garantir a alavancagem de verdade é configurar
+  # manualmente na Bitget, por símbolo, ANTES da próxima entrada — decisão e
+  # ação do Lucas, não do código. `set_leverage()` no `executor.py` continua
+  # sendo chamado (não é código morto — funciona quando o símbolo está
+  # genuinamente zerado há tempo, e não custa nada tentar), mas não é mais
+  # tratado como garantia.
   max_leverage: 2
   # Teto de capital por trade INDIVIDUAL, em % do equity (decisão do Lucas,
   # 17/07/2026). Motivo: o sizing por risco fixo (risk_pct / distância do
@@ -53,11 +83,21 @@ per_trade:
   max_notional_pct_equity: 50.0
 
 portfolio:
-  # Nº máximo de posições abertas simultâneas.
-  max_open_positions: 3
-  # Exposição nocional máxima como múltiplo do capital base.
+  # Nº máximo de posições abertas simultâneas. ELEVADO de 3 para 5 em
+  # 24-25/08/2026, decisão explícita do Lucas, no mesmo boot em que
+  # SOL/BNB/XRP entraram em trading.symbols (5 símbolos rastreados) — sem
+  # subir este teto, o 3º ativo aprovado sempre bloqueava os outros dois
+  # (medido ao vivo: XRP vetado com "Máx. posições atingido (3)" enquanto
+  # BTC/ETH/BNB já ocupavam as 3 vagas).
+  max_open_positions: 5
+  # Exposição nocional máxima como múltiplo do capital base. NÃO elevado
+  # junto — continua sendo o teto agregado real de exposição.
   max_total_exposure_mult: 2.0
   # Risco agregado máximo em aberto (soma do risco de todas as posições).
+  # NÃO elevado junto, de propósito: com risk_pct 0.5%/trade, 2.0% de teto
+  # aqui já limita a ~4 posições de risco pleno simultâneas, mesmo com
+  # max_open_positions em 5 — este é o freio real contra 5 posições cheias
+  # ao mesmo tempo, não o nº de posições em si.
   max_aggregate_risk_pct: 2.0
 
 drawdown:
@@ -141,6 +181,20 @@ trading:
   symbols:
     - "BTC/USDT:USDT"
     - "ETH/USDT:USDT"
+    # Adicionados 24/08/2026, decisão do Lucas — diversificação/mais
+    # oportunidades de trade, NÃO evidência de edge melhor: os 3 já estavam
+    # no universo de 8 símbolos da pesquisa 3 (research/RELATORIO-2026-08-18-
+    # pesquisa-3-perp.md), e a estratégia EXATA de produção nesse universo
+    # deu 0-1/8 séries positivas (holdout/WF). MNT ficou de fora — não existe
+    # como perp na Bitget (checado nos 761 mercados USDT-M, zero match).
+    # XRP tem precisão de 1 unidade inteira + mínimo de 5 USDT/ordem — com
+    # risk_pct 0.5% e equity pequeno, o tamanho por risco pode ficar abaixo
+    # do lote mínimo executável, arredondando pra mais risco que o pretendido
+    # nesse símbolo especificamente. Vale acompanhar o campo `capped`/
+    # `size` do `signal_approved` de XRP nas primeiras entradas.
+    - "SOL/USDT:USDT"
+    - "BNB/USDT:USDT"
+    - "XRP/USDT:USDT"
   # Perfis de horizonte. Cada um pode ter pesos/parâmetros próprios.
   profiles:
     daytrade:

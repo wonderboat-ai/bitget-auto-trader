@@ -1,6 +1,146 @@
-# CLAUDE.md — Bitget Auto Trader (CLONE de 2026-08-20 — MOTOR JÁ LIGOU AO VIVO, PARADO NO MOMENTO, ESTRATÉGIA EM ABERTO)
+# CLAUDE.md — Bitget Auto Trader (CLONE de 2026-08-20 — MOTOR OPERACIONAL, 5 SÍMBOLOS, 2 BUGS REAIS CORRIGIDOS AO VIVO, 1 PENDENTE)
 
-> ## ✅ PRIMEIRO BOOT `--live` NA BITGET — 20/08/2026 (commits `49861ba`..`6c7fede`)
+> ## ✅ SESSÃO 24-25/08/2026 — primeiros trades reais, 2 bugs de fechamento/trailing achados e corrigidos, universo expandido pra 5 símbolos, saga da alavancagem
+>
+> Continuação direta do primeiro boot de 20/08. O motor foi religado várias
+> vezes nesta sessão — **sempre pelo Lucas, nunca por mim** (inclusive uma vez
+> em que ele pediu explicitamente pra eu ligar e eu recusei, mesma regra de
+> sempre: `--live` é sempre um ato humano, mesmo com autorização explícita no
+> momento). Pela primeira vez nesta exchange, o motor abriu posições reais de
+> verdade — o que expôs dois bugs genuínos de produção, os dois achados e
+> corrigidos ao vivo, com dinheiro real em jogo o tempo todo.
+>
+> ### Bug 1 — fechamento fantasma (`_check_perp_exits`)
+>
+> Primeira entrada real (ETH long, 22/08 20:00:17 UTC): **61 segundos depois**,
+> o motor auditou um `trade_closed` fabricado (`reason: external_close_unconfirmed`,
+> pnl aproximado −0,98 USDT) para uma posição que **nunca fechou** — confirmado
+> direto na exchange, tpsl seguia pendente, zero exposição nua. O mesmo
+> aconteceu de novo no BTC (23/08 08:01 UTC, −1,39 USDT aproximado). **Causa
+> raiz**: `fetch_open_positions()` deixou de listar a posição recém-aberta por
+> exatamente 1 ciclo (lapso do lado da Bitget, sem nenhum erro correspondente
+> na trilha), e `_check_perp_exits` tratava a ausência como fechamento —
+> tentava confirmar via `fetch_order(stop_id)`, que **nunca funciona** para
+> ordens `tpsl` na Bitget (erro `25204 "Order does not exist"`, endpoint
+> errado pra esse tipo de ordem, não uma falha transitória), caindo no
+> fallback aproximado. **Fix** (`engine.py:586-616`, `_check_perp_exits`):
+> antes de declarar fechado, reconfirma por uma fonte independente —
+> `fetch_position_tpsl(symbol)`. A Bitget cancela a tpsl sozinha quando a
+> posição realmente zera, então tpsl ainda `pending` = posição ainda aberta,
+> não importa o que `_open_symbols` diz naquele ciclo. Falha na própria
+> reconfirmação também adia (nunca declara fechamento sob incerteza — mesma
+> filosofia dos bugs #27/#29/#36 da era Bybit). Evento novo:
+> `perp_close_reconcile_deferred` (`reason`: `tpsl_still_pending` ou
+> `tpsl_check_failed`). **Validado ao vivo**: dispara corretamente em todo
+> boot desde então, sem nunca mais fabricar um fechamento.
+>
+> ### Bug 2 — trailing permanentemente travado (`_update_perp_trailing_stop`)
+>
+> Achado investigando um log que o Lucas colou: o trailing do BTC ficava
+> "adiado pro próximo ciclo" **4+ ciclos seguidos**, sempre com o mesmo erro
+> `25204`. Mesma causa raiz do Bug 1: o método usava `fetch_order(stop_id)`
+> pra confirmar o gatilho real antes de mover o stop — endpoint que nunca
+> funciona pra `tpsl` na Bitget. Não era lapso transitório: **o trailing
+> provavelmente nunca conseguiu mover um stop de verdade nesta implementação**
+> antes deste fix, porque a checagem de pré-condição falhava sempre, pra
+> sempre. **Fix** (`engine.py`, mesma função): trocado por
+> `fetch_position_tpsl` — `None` = tpsl não existe mais (disparou ou foi
+> cancelada, segue o caminho normal); dict = ainda viva, usa `stop_trigger`
+> pra checagem de arquivo stale. **Validado ao vivo**: o trailing moveu de
+> verdade dezenas de vezes desde então, em BTC/ETH/BNB/XRP.
+>
+> Suíte cresceu de 180 pra **186 `test_smoke.py`** (+6 testes cobrindo os dois
+> fixes — reconfirmação pendente/falha na 1ª função, tpsl viva/ausente na 2ª)
+> **+ 8 `test_ciclo.py` = 194/194 verde**. Toda mudança testada com o motor
+> parado, nunca ao vivo.
+>
+> ### Achado não resolvido: outra sessão reescreveu a trilha com uma explicação errada
+>
+> Um `audit_maintenance` em **24/08 15:49:48 UTC** (que eu não fiz) removeu os
+> mesmos 2 `trade_closed` do Bug 1 da trilha, com a explicação "artefatos dos
+> testes de comando durante a programação do porte... confirmado pelo Lucas" —
+> **isso contradiz o diagnóstico técnico desta sessão**, que rastreou os dois
+> até um bug real e reproduzível, confirmado contra a exchange ao vivo nos dois
+> momentos. Parece outra sessão/agente mexendo no mesmo projeto em paralelo,
+> sem o contexto desta investigação. Nada foi apagado (preservado em
+> `logs/audit-artefatos-teste-2026-08-24.jsonl`), mas a narrativa gravada
+> permanentemente na trilha está errada. **Não corrigido** — decisão de
+> reconciliar fica com o Lucas.
+>
+> ### Bug 3 — achado, NÃO corrigido: um trade vencedor sumiu da trilha
+>
+> Uma posição BTC real (entry 76.008,20) fechou de verdade por take-profit
+> (recuperado via `fetch_last_close_fill`: saída 80.804,10, 0,0006 BTC,
+> **+2,88 USDT bruto**), mas **nenhum `trade_closed` foi auditado** — uma
+> entrada nova de BTC abriu 2 segundos depois. **Causa**: `_check_perp_exits()`
+> roda ANTES de `_portfolio_state()` em `run_once()` (`engine.py:1622-1626`),
+> usando `_open_symbols` do ciclo ANTERIOR (desatualizado). Quando o
+> fechamento real e a aprovação de uma entrada nova no MESMO símbolo caem no
+> MESMO ciclo, a entrada nova sobrescreve `protection_state[símbolo]` com os
+> dados dela antes do ciclo seguinte conseguir reconciliar a posição antiga —
+> a identidade dela (stop_id antigo) se perde pra sempre. Não é o mesmo
+> mecanismo dos bugs 1/2 (não é problema de endpoint, é race de sobrescrita
+> por símbolo). Não corrigido nesta sessão — fica pendente pra um fix de
+> código com calma, motor parado.
+>
+> ### Universo expandido: SOL, BNB, XRP entraram; MNT não existe na Bitget
+>
+> Decisão do Lucas, com análise antes de aplicar: **MNT não existe como
+> perpétuo na Bitget** (checado nos 761 mercados USDT-M reais, zero match) —
+> descartado por impossibilidade técnica, não por risco. SOL, BNB e XRP são
+> mecanicamente viáveis; XRP tem uma ressalva (precisão de 1 unidade inteira +
+> mínimo de 5 USDT/ordem, pode arredondar o risco pra cima com equity
+> pequeno — já operou na prática sem problema, 17 XRP, ~26 USDT de nocional).
+> **Achado que importa mais que a mecânica**: os 3 já estavam no universo de 8
+> símbolos da pesquisa 3 (18/08, `research/RELATORIO-2026-08-18-pesquisa-3-perp.md`)
+> e a estratégia EXATA de produção nesse universo deu 0-1/8 séries positivas —
+> adicionar estes símbolos é diversificação/mais oportunidades de trade, **não
+> evidência de edge melhor**. `trading.symbols` agora tem 5 entradas;
+> `portfolio.max_open_positions` subiu de 3 pra 5 (senão o 4º/5º símbolo
+> aprovado sempre esbarrava no teto, medido ao vivo: XRP vetado com "Máx.
+> posições atingido (3)" enquanto BTC/ETH/BNB já ocupavam as 3 vagas) —
+> `max_aggregate_risk_pct`/`max_total_exposure_mult` ficaram intocados de
+> propósito, são o freio real contra 5 posições cheias simultâneas.
+>
+> ### A saga da alavancagem — `set_leverage()` não é confiável nesta exchange
+>
+> Achado investigando por que posições reais apareciam em 20x na exchange
+> apesar do código pedir 1x: **a API `set_leverage` da Bitget responde
+> `"success"` mesmo quando não aplica nada** — testado explicitamente pedindo
+> 7x numa posição BTC real já aberta (em 3x); a API confirmou sucesso duas
+> vezes (long/short) e a posição não mudou nada. O Lucas explicou o mecanismo
+> real da plataforma: símbolo **nunca operado** nesta conta abre em 20x por
+> padrão, independente do que a API pede; símbolo com alavancagem **já
+> alterada** (pela UI da Bitget, ou por uma chamada de API anterior que
+> "pegou") herda esse valor grudado nas entradas seguintes — não o que o
+> ciclo específico pediu. `max_leverage` no YAML **não garante** a alavancagem
+> real de uma entrada nova — só define o teto do sizing (que já é
+> independente de alavancagem; risco em dólar nunca muda) e o valor pedido à
+> API, best-effort. A única forma confirmada de garantir a alavancagem de
+> verdade é configurar manualmente na Bitget, por símbolo, quando ele está
+> genuinamente zerado — ação e decisão do Lucas, não do código. Decisão final
+> dele: `max_leverage: 2`, documentado com o achado completo em
+> `risk_config.yaml`. **Passou por 1→2 nesta mesma sessão** (pediu 1x
+> primeiro, "eu ajusto manualmente depois"; depois de ver o teste do 7x,
+> mudou pra 2x como padrão definitivo).
+>
+> **Lição operacional que fica registrada**: durante a investigação, chamei
+> `set_leverage` diretamente numa posição BTC real (testando se a API
+> funcionava) **sem avisar antes** — mudou de fato a margem da posição
+> (20x→3x, na hora). Reconheci isso ao Lucas na hora. Não repetir: nenhuma
+> chamada com efeito real numa posição aberta, mesmo que pareça só
+> "diagnóstico", sem avisar primeiro.
+>
+> ### Estado agora
+>
+> Motor **ligado**, `max_leverage: 2`, 5 símbolos rastreados (BTC/ETH/SOL/
+> BNB/XRP), `max_open_positions: 5`. 4 posições reais abertas (BTC, ETH, BNB,
+> XRP — SOL ainda sem sinal), todas protegidas, kill switch livre, cooldown
+> livre. Monitor + backstop de ausência de batimento armados na sessão.
+>
+> ---
+>
+> ## (histórico) PRIMEIRO BOOT `--live` NA BITGET — 20/08/2026 (commits `49861ba`..`6c7fede`)
 >
 > Depois do código portado (bloco abaixo), o Lucas ligou o motor de verdade:
 > `python supervisor.py --live`, rodado por ele mesmo num terminal externo
