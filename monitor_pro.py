@@ -530,8 +530,14 @@ def _detalhe_evento(ev: dict) -> tuple[str, str]:
         return (f"{ev.get('reason', '?')}  entry {_fmt_preco(ev.get('entry_price'))} → "
                 f"exit {_fmt_preco(ev.get('exit_price'))}  pnl {_fmt_usd(pnl)}", cor)
     if tipo == "trailing_stop_moved":
+        # `breakeven_floor` (25/08/2026): o movimento veio do PISO DE BREAKEVEN
+        # (stop travado na entrada + as duas taxas), não do trailing normal.
+        # São coisas diferentes e a distinção importa na hora de julgar o
+        # resultado: um stop no piso significa "este trade não perde mais",
+        # não "este trade está indo bem". Eventos antigos não têm o campo.
+        marca = "  [breakeven]" if ev.get("breakeven_floor") else ""
         return (f"stop {_fmt_preco(ev.get('old_stop'))} → {_fmt_preco(ev.get('new_stop'))}  "
-                f"(pico {_fmt_preco(ev.get('peak_price'))})", COR_CIANO)
+                f"(pico {_fmt_preco(ev.get('peak_price'))}){marca}", COR_CIANO)
     if tipo == "cooldown_triggered":
         return (f"{ev.get('consecutive_stops', '?')}º stop do dia → cooldown "
                 f"{ev.get('cooldown_minutes', '?')}min", COR_AMARELO)
@@ -803,7 +809,7 @@ def _tabela_grade(symbols: list[str], r: Retrato, feed: Feed, sessao: Sessao,
     largura_gauge = 24 if cheio else 14
 
     colunas = [("#", "right", 2), ("SÍMBOLO", "left", 8), ("LADO", "center", 7),
-               ("PREÇO", "right", 11), ("Δ24H", "right", 8), ("TRACE", "left", largura_trace)]
+               ("PREÇO", "right", 11), ("ENTRADA", "right", 11), ("TRACE", "left", largura_trace)]
     if cheio:
         colunas += [("STOP", "right", 11), ("ALVO", "right", 11)]
     colunas += [("STOP ◄──► ALVO", "left", largura_gauge), ("LEV", "right", 4),
@@ -824,7 +830,6 @@ def _tabela_grade(symbols: list[str], r: Retrato, feed: Feed, sessao: Sessao,
         side = pos.get("side") or prot.get("side") or "long"
         preco_info = r.precos.get(symbol) or {}
         preco = preco_info.get("last") if isinstance(preco_info, dict) else preco_info
-        delta_pct = preco_info.get("percentage") if isinstance(preco_info, dict) else None
 
         entrada = prot.get("entry_price") or pos.get("entryPrice")
         stop = prot.get("stop_price")
@@ -851,7 +856,7 @@ def _tabela_grade(symbols: list[str], r: Retrato, feed: Feed, sessao: Sessao,
             Text(" LONG " if side == "long" else " SHORT ",
                  style="bold black on #00ff9f" if side == "long" else "bold black on #ff3860"),
             Text(_fmt_preco(preco), style="bold white"),
-            Text(_fmt_pct(delta_pct), style=_cor_mercado(delta_pct)),
+            Text(_fmt_preco(entrada), style=COR_NEUTRO),
             _sparkline(historico),
         ]
         if cheio:

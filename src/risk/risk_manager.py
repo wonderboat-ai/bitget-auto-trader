@@ -95,8 +95,17 @@ class RiskManager:
         kill_switch_state.save(False, "")
 
     # ---------------------- Cooldown por símbolo (21/07, 3 níveis desde 25/07) ----------------------
-    def record_trade_close(self, symbol: str, reason: str) -> None:
+    def record_trade_close(self, symbol: str, reason: str, *, no_loss: bool = False) -> None:
         """Chamado pelo engine sempre que uma posição fecha (qualquer motivo).
+
+        `no_loss=True` significa: o stop disparou, mas NA ENTRADA OU ACIMA dela
+        (long; espelhado em short) — ou seja, a operação não perdeu dinheiro.
+        Nesse caso a sequência de stops NÃO anda. Decisão do Lucas em
+        25/08/2026, junto com o piso de breakeven: um stop no piso é o
+        mecanismo de proteção FUNCIONANDO, não evidência de que o símbolo está
+        hostil. Sem esta distinção, ligar o piso ligava junto uma metralhadora
+        de cooldowns — cada trade que saísse no zero pausaria o símbolo, e com
+        `consecutive_stops_trigger: 1` isso é imediato.
 
         `reason == "stop_loss"` incrementa a sequência de stops seguidos DO
         SÍMBOLO; ao atingir o gatilho (`consecutive_stops_trigger`), ativa um
@@ -123,6 +132,19 @@ class RiskManager:
             entry["consecutive_stops"] = 0
             self._cooldown[symbol] = entry
             cooldown_state.save(self._cooldown)
+            return
+
+        if no_loss:
+            # NEUTRO de propósito: não incrementa E não zera. Um stop no zero
+            # não é evidência de que o símbolo está hostil (não incrementa),
+            # mas também não é evidência de que parou de estar (não zera) — se
+            # o trade ANTERIOR foi um stop de verdade, essa informação continua
+            # valendo. Com o gatilho em 1 stop isso não muda o resultado
+            # prático hoje; muda se o gatilho voltar a subir.
+            log.info("Stop de %s fechou na entrada ou acima — cooldown NÃO acionado "
+                     "(sequência mantida em %d)", symbol, entry.get("consecutive_stops", 0))
+            audit("cooldown_skipped_no_loss", symbol=symbol,
+                  consecutive_stops=entry.get("consecutive_stops", 0))
             return
 
         entry["consecutive_stops"] = entry.get("consecutive_stops", 0) + 1

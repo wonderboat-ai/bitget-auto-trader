@@ -291,7 +291,13 @@ TRADUCAO_EVENTO = {
         f"[{'green' if (e.get('pnl_usdt') or 0) >= 0 else 'red'}]fechou[/] "
         f"{_curto(e['symbol'])} ({e.get('reason','?')}) pnl={_fmt_usd(e.get('pnl_usdt'))}"
     ),
-    "trailing_stop_moved": lambda e: f"[cyan]trailing[/] {_curto(e['symbol'])} stop {_fmt_preco(e.get('old_stop'))}→{_fmt_preco(e.get('new_stop'))}",
+    # `breakeven_floor` (25/08/2026): distingue o trailing normal do PISO DE
+    # BREAKEVEN (stop travado na entrada + as duas taxas). Eventos antigos não
+    # têm o campo e caem no rótulo de sempre.
+    "trailing_stop_moved": lambda e: (
+        f"[cyan]{'breakeven' if e.get('breakeven_floor') else 'trailing'}[/] "
+        f"{_curto(e['symbol'])} stop {_fmt_preco(e.get('old_stop'))}→{_fmt_preco(e.get('new_stop'))}"
+    ),
     "cooldown_triggered": lambda e: f"[yellow]cooldown[/] {_curto(e['symbol'])} por {e.get('cooldown_minutes','?')}min",
     "cooldown_reset": lambda e: f"[cyan]cooldown liberado[/] {_curto(e['symbol'])}",
     "kill_switch_tripped": lambda e: f"[bold red]KILL SWITCH DISPAROU[/] {e.get('reason','')}",

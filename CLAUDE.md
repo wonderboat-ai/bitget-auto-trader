@@ -1,4 +1,159 @@
-# CLAUDE.md — Bitget Auto Trader (CLONE de 2026-08-20 — MOTOR OPERACIONAL, 5 SÍMBOLOS, 2 BUGS REAIS CORRIGIDOS AO VIVO, 1 PENDENTE)
+# CLAUDE.md — Bitget Auto Trader (CLONE de 2026-08-20 — MOTOR OPERACIONAL, 5 SÍMBOLOS, 3 BUGS REAIS CORRIGIDOS AO VIVO, 1 PENDENTE)
+
+> ## ✅ SESSÃO 25/08/2026 (noite) — piso de breakeven no trailing, cooldown só em prejuízo, e o bug que mantinha o cooldown desarmado desde sempre
+>
+> Três mudanças no MOTOR (risco/execução), todas com o motor parado, todas
+> testadas antes de subir: **252/252 verde** (232 `test_smoke.py` + 20
+> `test_ciclo.py`), rodados de uma cópia fora do repositório.
+>
+> ### 1) Piso de breakeven no trailing — pedido, MEDIDO, reprovado, e ligado assim mesmo
+>
+> Pedido do Lucas: *"quando o preço superar a entrada, ajustar o trailing pro
+> preço de entrada acima do pagamento das taxas, e assim não perco mais nessa
+> operação"*. Implementado como um PISO: `stop = max(pico − trail, breakeven)`
+> em long, espelhado em short.
+>
+> **A conta não é a entrada crua** — `signal.breakeven_price()`:
+>
+>     saída·(1 − f) ≥ entrada·(1 + f)  →  piso = entrada·(1+f)/(1−f)
+>
+> Com f=0,06% dá **+0,12007%** (long) e **−0,11993%** (short). Não é
+> `entrada·(1+2f)`: a taxa de saída incide sobre o preço de SAÍDA. Sair na
+> entrada crua ainda perde as duas pernas de fee — seria um "breakeven" que dá
+> prejuízo, exatamente o que o pedido queria evitar. A função vive em
+> `src/strategy/signal.py` (junto de `TRAIL_MIN_STEP_PCT`) porque engine e
+> backtester precisam da MESMA conta — paridade é requisito.
+>
+> **Guard que importa mais que a regra**: se o pico já passou do breakeven mas
+> o preço RECUOU pra baixo dele, o motor NÃO move nada. Armar ali poria o stop
+> acima do mercado e a exchange dispararia na hora — um fechamento a mercado
+> disfarçado. Validado ao vivo: BNB e SOL não foram tocados justamente por isso.
+>
+> **A MEDIÇÃO, que é o que fica pra próxima vez que alguém pensar nisso.**
+> A/B em 3 anos de candles de 4h da PRÓPRIA Bitget (5 símbolos de produção,
+> 6.564 candles cada, fee 0,06%/perna), kill switch neutralizado pros dois
+> lados percorrerem a mesma janela. Mediana do retorno por série:
+>
+>     sem piso    -23,13%     <- baseline
+>     arm 0,00R   -33,62%     <- a regra como pedida: 10,5 pp PIOR
+>     arm 0,25R   -30,58%
+>     arm 0,50R   -25,27%
+>     arm 1,00R   -23,04%     <- empata com não ter piso (é no-op)
+>     arm 1,50R   -23,13%     <- idêntico ao baseline
+>
+> **Não existe ponto de armamento que ajude, e a razão é ESTRUTURAL**:
+> `trail_distance` É a distância do stop inicial, então o trailing sozinho já
+> põe o stop na entrada exatamente em +1R. Piso que atua ANTES de +1R aperta o
+> stop pra dentro do ruído; DEPOIS de +1R não tem o que fazer. Sobra só a
+> margem da taxa.
+>
+> Assinatura do custo: trades +55% (4.373 → 6.774), win rate SOBE (34,9% →
+> 38,8% — mais saídas em ~0) e alvos atingidos CAEM (623 → 571). Win rate
+> melhor com resultado pior é cortar ganhador pra evitar perdedor.
+>
+> **O problema que motivou o pedido é real e está medido**: 2.400 de 2.846
+> trades negativos (84%) chegaram a passar do breakeven antes de virar. Mas a
+> TAXA disso quase não cai com o piso (54,9% → 51,0%), porque boa parte só
+> passou do breakeven num PAVIO intra-candle — o motor decide com o preço
+> observado no ciclo (~60s), e um pico que sobe e volta dentro do mesmo minuto
+> nunca chega a armar. **Isso é limite de amostragem, não de regra.**
+>
+> O que o piso REALMENTE entrega: 3.370 de 6.774 trades fechando "de graça"
+> (~0) contra 174 sem ele. Metade das operações vira trade grátis.
+>
+> **Ligado por decisão explícita do Lucas depois de ver esses números**
+> (`breakeven_after_fees: true`, `breakeven_arm_r: 0.0`). A tabela inteira está
+> comentada dentro do `risk_config.yaml` — quem abrir o arquivo daqui a seis
+> meses vê o número, não só a decisão. Desligar é uma palavra.
+>
+> **Confirmado ao vivo no 1º boot**: 4 segundos depois de religar, ETH foi de
+> 2.379,02 → 2.429,3635 e BTC de 77.506,78 → 78.368,3857, ambos com
+> `breakeven_floor=True` na trilha, e o gatilho RELIDO da exchange
+> (`fetch_position_tpsl`) bateu com o piso calculado.
+>
+> ### 2) Cooldown só em stop com PREJUÍZO
+>
+> Pedido do Lucas: *"quando fechar no piso, não ative o cooldown; somente em
+> stop abaixo da entrada"*. `RiskManager.record_trade_close()` ganhou
+> `no_loss`. O fechamento continua sendo auditado como `stop_loss` (foi o stop
+> que disparou, e mentir corromperia a auditoria) — o que muda é só o efeito no
+> cooldown, e a trilha registra o porquê num evento novo,
+> `cooldown_skipped_no_loss`.
+>
+> `no_loss` é **NEUTRO**: não incrementa E não zera a sequência. Um stop no
+> zero não é evidência de que o símbolo está hostil, mas também não é evidência
+> de que deixou de estar. Com `consecutive_stops_trigger: 1` isso não muda nada
+> hoje; muda se o gatilho voltar a subir.
+>
+> Sem essa distinção, ligar o piso ligava junto uma **metralhadora de
+> cooldowns**: cada saída no zero pausaria o símbolo na hora.
+>
+> ### 3) BUG #51 — `opened_ts` apagado, e o cooldown NUNCA armou neste deployment
+>
+> Achado analisando uma sessão ao vivo: 4 idas-e-voltas de BTC em 42 minutos,
+> **zero cooldown**. Rastreado até a linha.
+>
+> `_persist_peak_only` (dentro de `_update_perp_trailing_stop`) repersistia a
+> proteção SEM repassar `opened_ts` — `set_protection` gravava o default `None`
+> e **apagava a âncora**. Essa função roda a cada avanço de pico, muito mais
+> vezes que o movimento de stop logo abaixo (que sempre preservou), então o
+> campo morria no 1º ou 2º ciclo de QUALQUER posição. Cadeia:
+>
+>     opened_ts apagado
+>       -> fetch_last_close_fill se recusa a responder (sem âncora temporal)
+>       -> todo fechamento perp caía em external_close_unconfirmed
+>       -> como só reason="stop_loss" alimenta o cooldown,
+>          o freio contra reentrada em rajada (bug #30) ficava
+>          PERMANENTEMENTE DESARMADO
+>
+> O bug #30 nasceu depois de um loop de reentrada custar 53 USDT em 8 minutos.
+> O mecanismo criado pra conter exatamente isso estava cego desde sempre nesta
+> exchange — e o piso de breakeven, que multiplica stop-outs, ia piorar isso.
+>
+> **Fix**: uma linha (`opened_ts=protection.get("opened_ts")`). **Regressão
+> explícita na suíte** (seção 33f) pra não voltar em silêncio.
+>
+> **Reparo do estado vivo**: as 4 posições abertas já tinham perdido a âncora.
+> Recuperadas do `order_executed` da própria trilha, casadas por `stop_id` E
+> confirmadas por `entry_price` (nenhum valor inventado; símbolo que não batesse
+> seria pulado). Motor parado, backup antes, escrita atômica pelo `_save` do
+> módulo, diff campo a campo depois (só `opened_ts` mudou nas 4), e
+> `protection_opened_ts_repaired` auditado na trilha.
+>
+> **Confirmado ao vivo depois do religamento**: ETH teve o pico avançado
+> (2.455,37 → 2.457,99) SEM mover o stop — ou seja, quem gravou foi o
+> `_persist_peak_only`, o caminho que apagava — e a âncora sobreviveu.
+>
+> ### Short: implementado e testado, mas SEM quilometragem real
+>
+> As duas regras são simétricas e foram exercitadas ponta a ponta no motor com
+> estado isolado. Mas a trilha desta exchange tem **14 entradas reais, todas
+> `buy`** — 92 movimentos de trailing, todos `long`, zero fechamento short. O
+> caminho short nunca tocou dinheiro aqui. É alcançável (perp; o veto de short
+> só existe em spot) e é questão de tempo.
+>
+> ### Lições de método desta sessão
+>
+> - **A 1ª tentativa de baixar dados produziu um dataset com metade dos candles
+>   faltando, e parecia perfeito** (timestamps em ordem, zero duplicata). Causa:
+>   a Bitget entrega no máximo **200 candles por lote** e, com `limit=1000`,
+>   devolve 200 de uma janela DESLOCADA em relação ao `since` pedido. Avançar o
+>   cursor pelo fim desse lote pula o pedaço que nunca veio. Sempre contar
+>   FUROS (`(ts_fim − ts_ini)/passo + 1` vs `len`) antes de rodar qualquer
+>   medição.
+> - **O kill switch contamina A/B**: com reset manual, cada braço para numa data
+>   diferente e as janelas deixam de ser comparáveis. Neutralizar pra medir, e
+>   dizer que neutralizou.
+> - `main.py --once` em dry-run É seguro pra validar boot em perp:
+>   `_check_perp_exits` retorna cedo em `dry_run`, e o trailing só é alcançável
+>   por dentro dela.
+>
+> ### Estado ao fim da sessão
+>
+> Motor **ligado** (boot 26/08 01:06:42 UTC). 4 posições: BTC e ETH travadas no
+> piso (não perdem mais); BNB e SOL ainda com risco cheio (preço abaixo do
+> respectivo breakeven). Kill switch livre, nenhum cooldown ativo — e agora,
+> pela primeira vez neste deployment, **capaz de disparar**.
 
 > ## ✅ SESSÃO 25/08/2026 (madrugada) — observabilidade: dois monitores de terminal, risco em USDT no painel
 >
@@ -131,14 +286,14 @@
 > inteiras (Block Elements é a faixa de risco conhecida agora; qualquer
 > faixa nova é bet até alguém confirmar ao vivo).
 >
-> ### Pendência de documentação (não mexida aqui)
+> ### Pendência de documentação — ✅ RESOLVIDA em 25/08 (noite)
 >
-> A seção `## PRÓXIMA AÇÃO (ler antes de qualquer outra coisa)` deste arquivo
-> ainda é a herdada do clone da Bybit (20/08) e diz **"ESTE PROJETO ESTÁ
-> PAUSADO"**. Está errada pro Bitget: o motor aqui opera com dinheiro real
-> desde 22/08. Quem ler o arquivo de cima pra baixo bate primeiro no bloco de
-> sessão correto, mas a seção segue contradizendo o estado real — vale
-> reescrever numa próxima passada.
+> A seção `## PRÓXIMA AÇÃO` deste arquivo era a herdada do clone da Bybit
+> (20/08) e dizia **"ESTE PROJETO ESTÁ PAUSADO"** — errado pro Bitget, que
+> opera com dinheiro real desde 22/08. Corrigida: a seção ganhou um aviso de
+> topo deixando explícito que descreve `C:\BybitAutoTrader`, e o parágrafo de
+> abertura do arquivo idem. O texto histórico foi PRESERVADO (explica por que
+> este repositório existe), só deixou de se apresentar como o estado atual.
 
 > ## ✅ SESSÃO 24-25/08/2026 — primeiros trades reais, 2 bugs de fechamento/trailing achados e corrigidos, universo expandido pra 5 símbolos, saga da alavancagem
 >
@@ -525,10 +680,22 @@
 
 ---
 
-Contexto vivo do projeto para agentes (Claude Code/Cowork). **Este projeto está
-PAUSADO desde 20/08/2026** — ver "PRÓXIMA AÇÃO" abaixo antes de qualquer coisa;
-o robô está sendo portado pra um projeto IRMÃO (Bitget, mainnet direto), e esta
-pasta (Bybit) fica congelada como referência. Fonte completa de regras:
+Contexto vivo do projeto para agentes (Claude Code/Cowork).
+
+> ⚠️ **AVISO DE HERANÇA (corrigido em 25/08/2026).** O parágrafo abaixo e toda a
+> seção "PRÓXIMA AÇÃO" que vem depois foram herdados do clone do projeto da
+> **Bybit** e falam de **outro repositório**. Onde eles dizem "este projeto está
+> PAUSADO", leia **`C:\BybitAutoTrader`** — aquele sim está congelado.
+> **ESTE** repositório (`C:\BitgetAutoTrader`) opera com **dinheiro real desde
+> 22/08/2026**. O estado atual está nos blocos de SESSÃO no topo do arquivo,
+> que são a fonte de verdade; o que vem abaixo é histórico da era Bybit,
+> preservado porque as lições de engenharia continuam valendo (nunca posição
+> nua, cooldown, kill switch persistido, isolamento por ambiente), mas os
+> detalhes de API são de outra exchange.
+
+*(texto herdado da era Bybit, a partir daqui)* **Aquele projeto está
+PAUSADO desde 20/08/2026** — o robô foi portado pra um projeto IRMÃO (Bitget,
+mainnet direto), e a pasta da Bybit fica congelada como referência. Fonte completa de regras:
 `INSTRUCOES-PROJETO-v2.md` v2 + `RASCUNHO-instrucoes-v12-colar-manualmente.md`
 (v12, criado 20/08 — ver "Status atual" lá; ainda NÃO colada nas instruções
 do Claude Project — substitui a v11, colada em 19/08). Guia operacional humano: `PASSO-A-PASSO.md`
@@ -536,11 +703,19 @@ do Claude Project — substitui a v11, colada em 19/08). Guia operacional humano
 `PASSO-A-PASSO-18-08-2026.md` (as 3 ações manuais do Lucas). Idioma
 de trabalho: português do Brasil. Comentários de código explicam causa raiz.
 
-## PRÓXIMA AÇÃO (ler antes de qualquer outra coisa)
+## PRÓXIMA AÇÃO — ⚠️ SEÇÃO HISTÓRICA, é sobre o repositório da BYBIT
 
-### Status verificado em 20/08/2026 ~14:00 UTC — PROJETO PAUSADO: conta Bybit em disputa de KYC, saldo já portado pra Bitget, motor parado
+> **Não leia isto como o estado deste projeto.** Esta seção inteira veio do
+> clone e descreve `C:\BybitAutoTrader`, que está parado. O estado real do
+> Bitget Auto Trader está nos blocos de SESSÃO no topo do arquivo — o mais
+> recente manda. Mantida aqui porque o contexto (conflito de KYC, bloqueio
+> regulatório de derivativos no Brasil, motivo da migração) explica por que
+> este repositório existe.
 
-**ESTE PROJETO (Bybit) ESTÁ PAUSADO.** Não religar o motor nesta conta sem
+### Status verificado em 20/08/2026 ~14:00 UTC — o PROJETO DA BYBIT foi pausado: conta em disputa de KYC, saldo portado pra Bitget, motor parado
+
+**O PROJETO DA BYBIT (`C:\BybitAutoTrader`) ESTÁ PAUSADO** — não este.
+Não religar o motor naquela conta sem
 decisão explícita nova do Lucas — o contexto operacional mudou de forma
 estrutural nesta sessão (20/08). Se alguém pedir pra ligar/monitorar o motor
 aqui, confirmar antes: a intenção pode ser sobre o projeto NOVO (Bitget), não
@@ -3578,6 +3753,42 @@ da suíte — nenhuma contaminação residual.
     CÓPIA fora da pasta sincronizada elimina a classe inteira de problema. Foi
     assim que 307/307 foi confirmado nesta sessão. Também ficou no `.gitignore`
     `state/*.tmp` — a escrita atômica deixa órfãos quando o `replace` falha.
+
+## Bug corrigido em 25/08 (não reintroduzir)
+
+51. **`engine._persist_peak_only` apagava `opened_ts` — e com isso o cooldown
+    NUNCA armou nesta exchange.** A função repersiste a proteção a cada avanço
+    de pico do trailing, mas chamava `protection_state.set_protection()` **sem
+    repassar `opened_ts`**; o parâmetro tem default `None`, então cada gravação
+    apagava a âncora temporal da entrada. Como ela roda muito mais vezes que o
+    movimento de stop logo abaixo (que sempre preservou, com comentário
+    explicando por quê), o campo morria no 1º ou 2º ciclo de QUALQUER posição —
+    as 4 posições vivas em 25/08 estavam todas com `opened_ts: null` enquanto o
+    `order_executed` correspondente na trilha tinha o valor certo.
+    **Cadeia de consequências, e é ela que faz disto um bug sério e não um
+    detalhe de metadado**: sem âncora, `fetch_last_close_fill` se recusa a
+    responder (por desenho — "nunca adivinha"); sem ela, todo fechamento perp
+    caía em `reason="external_close_unconfirmed"` com PnL aproximado do alvo do
+    stop; e como **só `reason="stop_loss"` alimenta `record_trade_close`**, o
+    cooldown por símbolo (bug #30, criado depois de um loop de reentrada custar
+    53 USDT em 8 minutos) ficava **permanentemente desarmado**. O sintoma que
+    expôs isso: 4 idas-e-voltas de BTC em 42 minutos, todas fechando em
+    `external_close_unconfirmed`, sem um único `cooldown_triggered`.
+    **Fix**: uma linha — `opened_ts=protection.get("opened_ts")` na chamada de
+    `_persist_peak_only`. Regressão explícita na seção 33f de `test_smoke.py`
+    (avanço de pico SEM mover o stop tem que preservar a âncora), porque o
+    caminho é fácil de reintroduzir: qualquer `set_protection` novo que esqueça
+    um campo o zera em silêncio.
+    **Estado vivo reparado à parte** (motor parado, backup, escrita atômica,
+    diff campo a campo, `protection_opened_ts_repaired` auditado): as 4 âncoras
+    foram recuperadas do `order_executed` da própria trilha, casadas por
+    `stop_id` e confirmadas por `entry_price`.
+    **Lição que generaliza**: `set_protection()` recebe o registro INTEIRO, não
+    um patch — todo chamador precisa repassar TODOS os campos que quer manter.
+    Já são dois bugs da mesma família (este e o `opened_ts` do trailing que o
+    port da Bitget teve que consertar em 20/08). Se um terceiro aparecer, a
+    resposta certa deixa de ser "lembrar de repassar" e passa a ser mudar a
+    assinatura para merge-por-default.
 
 ## Estado exato — 21/07 ~21:25 UTC (investigação do whipsaw ETH + cooldown)
 

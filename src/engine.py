@@ -34,7 +34,8 @@ from src.execution.executor import Executor
 from src.logger import audit, get_logger
 from src.risk.risk_manager import PortfolioState, RiskManager
 from src.strategy.deterministic import DeterministicStrategy, StrategyParams
-from src.strategy.signal import TRAIL_MIN_STEP_PCT
+from src.strategy.signal import (TRAIL_MIN_STEP_PCT, breakeven_armado,
+                                 breakeven_price)
 
 log = get_logger("engine", get_log_level())
 
@@ -583,7 +584,22 @@ class Engine:
         # Cooldown por símbolo: mesma regra do caminho spot — só stop_loss
         # CONFIRMADO incrementa a sequência; qualquer outro motivo (incl.
         # take_profit e external_close_unconfirmed) reseta.
-        self.risk.record_trade_close(symbol, reason)
+        #
+        # Refinamento de 25/08/2026 (pedido do Lucas, junto com o piso de
+        # breakeven): stop que fechou NA ENTRADA OU ACIMA dela não é prejuízo —
+        # é o piso (ou o trailing já acima da entrada) fazendo exatamente o que
+        # deveria. Cooldown existe pra conter sequência de PERDA; acioná-lo
+        # numa saída no zero pausaria o símbolo por estar dando certo.
+        # A comparação é com a ENTRADA, não com o breakeven: é o critério que o
+        # Lucas nomeou, e a faixa entre os dois (onde o bruto é positivo mas a
+        # taxa come) tem a largura de uma taxa — 0,12% — e praticamente não
+        # ocorre, porque o piso só arma ACIMA dela e o trailing só passa da
+        # entrada em +1R.
+        stop_sem_prejuizo = False
+        if reason == "stop_loss" and entry_price and exit_price:
+            stop_sem_prejuizo = (exit_price >= entry_price if side == "long"
+                                 else exit_price <= entry_price)
+        self.risk.record_trade_close(symbol, reason, no_loss=stop_sem_prejuizo)
 
         # NÃO existe "ordem irmã órfã" na Bitget, e por isso o bloco que a
         # cancelava (era o coração do bug #49 na Bybit) foi REMOVIDO em vez de
@@ -774,6 +790,39 @@ class Engine:
 
         return deferred
 
+    def _piso_breakeven(self, protection: dict, side: str) -> float | None:
+        """Piso que o stop trailed não pode furar depois que a posição já esteve
+        no lucro LÍQUIDO (25/08/2026). `None` = regra desligada ou sem dado.
+
+        Por que existe: `trail_distance` é a distância do stop ORIGINAL, então
+        `pico − trail` só ultrapassa a entrada depois de 1R inteiro a favor.
+        Entre a entrada e +1R o stop fica abaixo da entrada e um trade que subiu
+        e voltou fecha negativo — o caso que este piso elimina.
+
+        Duas escolhas deliberadas:
+
+        (a) O gatilho é o PICO, não o preço atual. Uma vez que o preço tenha
+            passado do breakeven, o piso está armado PARA SEMPRE naquela
+            posição, mesmo que o preço recue depois. Usar o preço atual faria o
+            piso ligar e desligar a cada oscilação.
+
+        (b) O piso NÃO é a entrada crua, é a entrada mais as duas taxas. Sair
+            exatamente na entrada ainda perde as duas pernas de fee — seria um
+            "breakeven" que dá prejuízo, que é justamente o que o pedido queria
+            evitar. A conta fica em `signal.breakeven_price` porque o
+            backtester usa a MESMA (paridade)."""
+        det = self._decision_cfg.get("deterministic") or {}
+        if not det.get("breakeven_after_fees"):
+            return None
+        entry = protection.get("entry_price")
+        if not entry:
+            return None
+        try:
+            fee = float(det.get("taker_fee_pct", 0.06)) / 100.0
+        except (TypeError, ValueError):
+            return None
+        return breakeven_price(float(entry), side == "long", fee)
+
     def _update_perp_trailing_stop(self, symbol: str, protection: dict, price: float) -> None:
         """Move o stop REAL de uma posição perp com trailing ativo
         (28/07/2026). Diferente do spot (_update_trailing_stop): perp nunca
@@ -789,14 +838,31 @@ class Engine:
         cur_stop = float(protection.get("stop_price") or 0.0)
         stored_peak = float(protection.get("peak_price") or protection.get("entry_price") or 0.0)
 
+        # Piso de breakeven (ver _piso_breakeven). Entra ANTES do cálculo de
+        # `breached`, de propósito: se o piso ficar do lado errado do preço
+        # atual (pico já passou do breakeven mas o preço recuou pra baixo dele),
+        # `breached` fica True e o método não move NADA — o stop antigo continua
+        # valendo e o próximo ciclo tenta de novo. Nunca se tenta armar um stop
+        # em cima ou além do mercado, que a exchange dispararia na hora.
+        piso = self._piso_breakeven(protection, side)
+        arm_r = float((self._decision_cfg.get("deterministic") or {}).get("breakeven_arm_r", 0.0) or 0.0)
+        entrada = float(protection.get("entry_price") or 0.0)
+        usou_piso = False
+
         if side == "long":
             peak = max(stored_peak, price)
             new_stop = peak - trail
+            if (piso is not None and piso > new_stop
+                    and breakeven_armado(peak, entrada, trail, piso, True, arm_r)):
+                new_stop, usou_piso = piso, True
             breached = price <= new_stop
             improved = new_stop > cur_stop + price * TRAIL_MIN_STEP_PCT
         else:  # short: "peak" aqui é o FUNDO (menor preço visto desde a entrada)
             peak = min(stored_peak, price)
             new_stop = peak + trail
+            if (piso is not None and piso < new_stop
+                    and breakeven_armado(peak, entrada, trail, piso, False, arm_r)):
+                new_stop, usou_piso = piso, True
             breached = price >= new_stop
             improved = new_stop < cur_stop - price * TRAIL_MIN_STEP_PCT
 
@@ -809,7 +875,22 @@ class Engine:
                     take_profit=protection.get("take_profit"), stop_price=stop_price,
                     size=size, stop_id=stop_id, tp_id=tp_id, side=side,
                     profile=protection.get("profile"), trailing=True,
-                    trail_distance=trail, peak_price=peak)
+                    trail_distance=trail, peak_price=peak,
+                    # BUG ACHADO EM 25/08/2026, ao analisar uma sessão ao vivo:
+                    # sem repassar `opened_ts` aqui, `set_protection` gravava o
+                    # default None e APAGAVA a âncora temporal da entrada. Esta
+                    # função roda a cada avanço de pico (muito mais vezes que o
+                    # movimento de stop logo abaixo, que sempre preservou), então
+                    # o campo era perdido no primeiro ou segundo ciclo de QUALQUER
+                    # posição. Consequência em cadeia, medida na trilha:
+                    # `fetch_last_close_fill` se recusa a responder sem âncora ->
+                    # todo fechamento perp caía em `external_close_unconfirmed`
+                    # com PnL aproximado do alvo do stop -> como só
+                    # `reason="stop_loss"` alimenta o cooldown, o freio contra
+                    # reentrada em rajada (bug #30) ficava PERMANENTEMENTE
+                    # desarmado. 4 idas-e-voltas de BTC em 42 min sem um único
+                    # cooldown foi o sintoma que expôs isto.
+                    opened_ts=protection.get("opened_ts"))
             except Exception as exc:  # noqa: BLE001
                 log.warning("Falha ao persistir pico do trailing perp de %s: %s", symbol, exc)
 
@@ -898,9 +979,15 @@ class Engine:
         try:
             audit("trailing_stop_moved", symbol=symbol, side=side, old_stop=cur_stop,
                   new_stop=new_stop, peak_price=peak, size=size,
-                  stop_id=new_order.get("id"))
-            log.info("TRAILING (perp) moveu stop de %s: %.2f -> %.2f (pico %.2f)",
-                     symbol, cur_stop, new_stop, peak)
+                  stop_id=new_order.get("id"),
+                  # Distingue na trilha o movimento normal do trailing do
+                  # movimento causado pelo PISO de breakeven — sem isto, medir
+                  # depois quanto a regra nova ajudou (ou atrapalhou) exigiria
+                  # refazer a conta de fora, com a taxa da época.
+                  breakeven_floor=usou_piso)
+            log.info("TRAILING (perp) moveu stop de %s: %.2f -> %.2f (pico %.2f)%s",
+                     symbol, cur_stop, new_stop, peak,
+                     "  [piso de breakeven]" if usou_piso else "")
         except Exception as audit_exc:  # noqa: BLE001
             log.critical("Trailing (perp) moveu o stop de %s mas FALHA ao "
                          "auditar (trilha pode não refletir): %s", symbol, audit_exc)

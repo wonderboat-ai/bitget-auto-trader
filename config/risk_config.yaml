@@ -169,6 +169,93 @@ decision:
     # NOVAS a partir de agora — as posições já abertas antes deste boot
     # mantêm o stop/TP fixo com que foram abertas.
     trailing: true
+
+    # ---- PISO DE BREAKEVEN NO TRAILING (25/08/2026, pedido do Lucas) ----
+    # Problema que resolve: o trailing move o stop para `pico − trail_distance`,
+    # e `trail_distance` é a distância do stop ORIGINAL (1,5×ATR). Ou seja, o
+    # stop só passa da entrada quando o preço já andou 1R inteiro a favor. Na
+    # faixa entre a entrada e +1R o stop continua ABAIXO da entrada — então um
+    # trade que subiu, virou e voltou fecha NEGATIVO mesmo tendo estado no
+    # lucro. Medido na amostra real do projeto: 34 dos 43 trades chegaram a
+    # ficar positivos e 65% desses fecharam no vermelho (ver "Análise da
+    # amostra real de trades" no CLAUDE.md).
+    #
+    # Com isto ligado, assim que o PICO observado passa do preço de breakeven
+    # (entrada + as duas taxas), o stop nunca mais desce abaixo desse ponto.
+    # O trailing normal continua mandando quando já está mais alto que o piso.
+    #
+    # ---- MEDIDO EM 25/08/2026, E O RESULTADO REPROVOU A REGRA ----
+    # A/B em 3 anos de candles de 4h da PRÓPRIA Bitget (5 símbolos de produção,
+    # 6.564 candles cada, fee 0,06%/perna), kill switch neutralizado para os
+    # dois lados percorrerem a MESMA janela. Mediana do retorno por série:
+    #
+    #     sem piso    -23,13%      <- baseline
+    #     arm 0,00R   -33,62%      <- a regra como pedida: 10,5 pp PIOR
+    #     arm 0,25R   -30,58%
+    #     arm 0,50R   -25,27%
+    #     arm 0,75R   -25,65%
+    #     arm 1,00R   -23,04%      <- empata com não ter piso (é no-op, ver abaixo)
+    #     arm 1,50R   -23,13%      <- idêntico ao baseline
+    #
+    # Não existe ponto de armamento que ajude, e a razão é ESTRUTURAL, não
+    # estatística: `trail_distance` É a distância do stop inicial, então o
+    # trailing sozinho já coloca o stop na entrada exatamente em +1R. Qualquer
+    # piso que atue ANTES de +1R está apertando o stop para dentro do ruído, não
+    # protegendo nada; qualquer piso que atue DEPOIS de +1R não tem o que fazer,
+    # porque o trailing já chegou lá. Sobra só a margem da taxa (0,12%).
+    #
+    # O custo aparece como churn: com arm 0,00R os trades sobem 55% (4.373 ->
+    # 6.774), o win rate SOBE (34,9% -> 38,8% — mais saídas em ~0) e os alvos
+    # atingidos CAEM (623 -> 571). Win rate melhor com resultado pior é a
+    # assinatura clássica de cortar ganhador para evitar perdedor.
+    #
+    # O PROBLEMA que motivou o pedido é real e está medido: 2.400 de 2.846
+    # trades negativos (84%) chegaram a passar do breakeven antes de virar. Mas
+    # a causa não é falta de piso — é que "passar do breakeven" por um fio não
+    # significa nada quando o stop está a 1,5×ATR e o preço cruza esse ponto o
+    # tempo todo. Atacar isso pede outra alavanca (trail mais curto, alvo mais
+    # perto, ou entrada melhor), não um piso.
+    #
+    # ---- LIGADO MESMO ASSIM, POR DECISÃO EXPLÍCITA DO LUCAS (25/08/2026) ----
+    # Ele viu os números acima e reafirmou o pedido. A função-objetivo dele é
+    # declaradamente OUTRA, e isso está medido também:
+    #
+    #                                         sem piso   com piso
+    #   trades                                   4.373      6.774  (+55%)
+    #   fecharam "de graça" (~0)                    174      3.370
+    #   esteve no lucro e fechou no vermelho      54,9%      51,0%
+    #   USDT perdido nesses trades               -5.931     -4.509
+    #   alvos atingidos                             623        571
+    #   MEDIANA do retorno                      -23,13%    -33,62%
+    #
+    # Ou seja: metade das operações passa a fechar no zero em vez de perder —
+    # que é exatamente o pedido ("não perco mais nessa operação") — ao custo de
+    # 10,5 pontos percentuais de retorno e 52 alvos.
+    #
+    # E uma limitação que nenhum ajuste resolve: a TAXA de "esteve no lucro e
+    # fechou perdendo" quase não cai (54,9% -> 51,0%), porque boa parte desses
+    # trades só passou do breakeven num PAVIO intra-candle. O motor decide com o
+    # preço observado no ciclo (~60s); um pico que sobe e volta dentro do mesmo
+    # minuto nunca chega a armar o piso. Isso é limite de amostragem, não de
+    # regra.
+    #
+    # Para DESLIGAR: `false` aqui. Nada mais precisa mudar.
+    breakeven_after_fees: true
+
+    # Quanto o preço precisa andar A FAVOR, em múltiplos de 1R (a distância do
+    # stop inicial), antes de o piso armar. 0.0 = arma assim que passa do
+    # breakeven — é o comportamento que o Lucas descreveu e pediu ("passou a
+    # entrada e garantiu margem pra pagar as taxas, o trailing sobe pra
+    # entrada"). Valores maiores adiam o armamento; a varredura está na tabela
+    # acima. Só tem efeito com breakeven_after_fees: true.
+    breakeven_arm_r: 0.0
+
+    # Taxa TAKER da Bitget por perna, em %. Medida ao vivo em 20/08/2026 na
+    # sonda `probe_bitget.py` (0,06%) — a Bybit cobrava 0,055%, então não
+    # herde o número antigo. Só é usada para calcular o piso acima; não entra
+    # em nenhum sizing. Errar para MAIS é conservador (piso mais alto, sai um
+    # pouco no lucro); errar para menos é que é ruim (piso abaixo do zero real).
+    taker_fee_pct: 0.06
   # Config da camada Claude (usada só quando strategy: llm).
   llm:
     # Atualizado 22/07/2026 — "claude-sonnet-4-6" estava desatualizado

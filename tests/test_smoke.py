@@ -2318,6 +2318,347 @@ ok("bug#3: trailing_stop_moved auditado pra STALE/USDT:USDT apesar do lapso no f
 protection_state.clear_protection("STALE/USDT:USDT")
 _reset_fake_perp_trailing()
 
+# ---------- 32. PISO DE BREAKEVEN no trailing (25/08/2026, pedido do Lucas).
+# Problema: `trail_distance` e' a distancia do stop ORIGINAL, entao
+# `pico - trail` so' passa da entrada depois de 1R inteiro a favor -- entre a
+# entrada e +1R o stop fica ABAIXO da entrada e um trade que subiu, virou e
+# voltou fecha NEGATIVO mesmo tendo estado no lucro. Com o piso, assim que o
+# PICO passa do breakeven (entrada + as DUAS taxas), o stop nunca mais desce
+# abaixo desse ponto.
+#
+# O que estes testes protegem, em ordem de gravidade:
+#   (1) o piso nunca e' a entrada crua -- sair na entrada ainda perde 2 fees;
+#   (2) o piso NUNCA arma um stop em cima/alem do mercado (a exchange
+#       dispararia na hora, virando um fechamento a mercado disfarcado);
+#   (3) o piso nao rebaixa um trailing que ja' esta' mais alto que ele. ----------
+from src.strategy.signal import breakeven_price  # noqa: E402
+
+# 32h. A conta pura, antes de qualquer encanamento: no preco de breakeven o
+# resultado LIQUIDO (com as duas pernas de fee) e' exatamente zero.
+_f32 = 0.0006  # 0,06% taker da Bitget, medido ao vivo em 20/08/2026
+_be_long = breakeven_price(100.0, True, _f32)
+_be_short = breakeven_price(100.0, False, _f32)
+_liq_long = (_be_long - 100.0) - 100.0 * _f32 - _be_long * _f32
+_liq_short = (100.0 - _be_short) - 100.0 * _f32 - _be_short * _f32
+ok("breakeven_price LONG: resultado liquido no piso e' ZERO (paga as 2 fees)",
+   abs(_liq_long) < 1e-9, f"be={_be_long} liq={_liq_long}")
+ok("breakeven_price SHORT: resultado liquido no piso e' ZERO (paga as 2 fees)",
+   abs(_liq_short) < 1e-9, f"be={_be_short} liq={_liq_short}")
+ok("breakeven_price: o piso NAO e' a entrada crua (long acima, short abaixo)",
+   _be_long > 100.0 and _be_short < 100.0, f"{_be_long} / {_be_short}")
+ok("breakeven_price: entrada/taxa invalidas devolvem None (nunca piso zero)",
+   breakeven_price(0.0, True, _f32) is None
+   and breakeven_price(100.0, True, None) is None
+   and breakeven_price(100.0, True, 1.5) is None
+   and breakeven_price(100.0, True, -0.1) is None)
+
+_PISO32 = breakeven_price(100.0, True, _f32)          # ~100.1200720
+_PISO32_SHORT = breakeven_price(100.0, False, _f32)   # ~99.8800719
+
+
+# O interruptor de PRODUCAO ficou DESLIGADO depois da medicao de 25/08/2026
+# (ver risk_config.yaml). Teste que depende dele para exercitar a regra vira
+# um teste que passa por nao testar nada -- cada caso abaixo declara o seu.
+def _liga_piso(eng, arm_r=0.0):
+    eng._decision_cfg = {"strategy": "deterministic",
+                         "deterministic": {"trailing": True,
+                                           "breakeven_after_fees": True,
+                                           "taker_fee_pct": 0.06,
+                                           "breakeven_arm_r": arm_r}}
+    return eng
+
+
+def _prot32(**over):
+    base = {"entry_price": 100.0, "take_profit": 130.0, "stop_price": 95.0,
+            "size": 2.0, "stop_id": "tpsl-32", "tp_id": None, "side": "long",
+            "profile": "swing", "trailing": True, "trail_distance": 5.0,
+            "peak_price": 100.0}
+    base.update(over)
+    return base
+
+
+# 32a. LONG: o preco passou do breakeven mas AINDA nao andou 1R. Sem o piso o
+# stop iria pra 98 (abaixo da entrada, prejuizo garantido numa reversao); com o
+# piso vai pro breakeven.
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-32", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
+eng32a = _liga_piso(_eng31())
+eng32a._update_perp_trailing_stop("BTC/USDT:USDT", _prot32(), 103.0)
+mv32a = [c for c in eng32a.client.calls if c[0] == "move_stop_loss"]
+ok("piso LONG: stop vai pro BREAKEVEN (~100.12), nao pro pico-trail (98)",
+   len(mv32a) == 1 and abs(mv32a[0][2] - _PISO32) < 1e-9, str(mv32a))
+ok("piso LONG: o stop novo fica ACIMA da entrada (nao empata perdendo fee)",
+   len(mv32a) == 1 and mv32a[0][2] > 100.0, str(mv32a))
+ev32a = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+mvv32a = [e for e in ev32a if e["event"] == "trailing_stop_moved"]
+ok("piso LONG: trilha marca breakeven_floor=True (da' pra medir o efeito depois)",
+   len(mvv32a) == 1 and mvv32a[0].get("breakeven_floor") is True, str(mvv32a))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+# 32c. LONG: o PICO ja' passou do breakeven, mas o preco RECUOU pra baixo dele.
+# Armar o piso agora poria o stop ACIMA do mercado -> a exchange disparia na
+# hora. Comportamento correto: nao move nada; o stop antigo segue valendo e o
+# proximo ciclo tenta de novo.
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-32", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
+eng32c = _liga_piso(_eng31())
+# Persiste ANTES pra a assercao poder provar que o arquivo ficou intocado --
+# sem isto o teste passaria com o arquivo simplesmente vazio, que nao prova
+# nada. (Detalhe do codigo que isto expoe: `_persist_peak_only` so' grava
+# quando o pico AVANCA; aqui ele nao avanca, entao nada e' reescrito.)
+protection_state.set_protection(
+    "BTC/USDT:USDT", entry_price=100.0, take_profit=130.0, stop_price=95.0,
+    size=2.0, stop_id="tpsl-32", side="long", profile="swing",
+    trailing=True, trail_distance=5.0, peak_price=103.0)
+eng32c._update_perp_trailing_stop("BTC/USDT:USDT", _prot32(peak_price=103.0), 100.05)
+ok("piso LONG: preco abaixo do piso -> NAO arma stop em cima do mercado",
+   not any(c[0] == "move_stop_loss" for c in eng32c.client.calls), str(eng32c.client.calls))
+prot32c = protection_state.load().get("BTC/USDT:USDT")
+ok("piso LONG: stop real REALMENTE intocado (segue 95) apos o piso ser recusado",
+   prot32c is not None and prot32c.get("stop_price") == 95.0, str(prot32c))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+# 32d. LONG: trailing normal ja' esta' bem acima do piso -> o piso nao encosta
+# em nada (nao rebaixa protecao boa).
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-32", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
+eng32d = _liga_piso(_eng31())
+eng32d._update_perp_trailing_stop("BTC/USDT:USDT", _prot32(), 120.0)
+mv32d = [c for c in eng32d.client.calls if c[0] == "move_stop_loss"]
+ok("piso LONG: com trailing ja' acima do piso, manda o trailing (115), nao o piso",
+   len(mv32d) == 1 and abs(mv32d[0][2] - 115.0) < 1e-9, str(mv32d))
+ev32d = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+mvv32d = [e for e in ev32d if e["event"] == "trailing_stop_moved"]
+ok("piso LONG: trilha marca breakeven_floor=False quando quem mandou foi o trailing",
+   len(mvv32d) == 1 and mvv32d[0].get("breakeven_floor") is False, str(mvv32d))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+# 32e. SHORT: espelho de 32a -- o piso fica ABAIXO da entrada e o stop desce
+# ate' ele (em short, lucro e' preco caindo).
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-32", "stop_trigger": 105.0,
+                                  "tp_trigger": None, "status": "pending"}
+eng32e = _liga_piso(_eng31())
+eng32e._update_perp_trailing_stop(
+    "BTC/USDT:USDT", _prot32(side="short", stop_price=105.0, take_profit=70.0), 97.0)
+mv32e = [c for c in eng32e.client.calls if c[0] == "move_stop_loss"]
+ok("piso SHORT: stop desce ate' o breakeven (~99.88), nao para 102 (fundo+trail)",
+   len(mv32e) == 1 and abs(mv32e[0][2] - _PISO32_SHORT) < 1e-9, str(mv32e))
+ok("piso SHORT: o stop novo fica ABAIXO da entrada (espelho do long)",
+   len(mv32e) == 1 and mv32e[0][2] < 100.0, str(mv32e))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+# 32f. DESLIGADO no YAML -> comportamento EXATAMENTE o de antes (stop abaixo da
+# entrada). Mesma disciplina de exit_on_signal/trailing/cooldown: toda
+# capacidade nova tem que poder ser desligada sem tocar em codigo.
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-32", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
+eng32f = _eng31()
+eng32f._decision_cfg = {"strategy": "deterministic", "deterministic": {"trailing": True}}
+eng32f._update_perp_trailing_stop("BTC/USDT:USDT", _prot32(), 103.0)
+mv32f = [c for c in eng32f.client.calls if c[0] == "move_stop_loss"]
+ok("piso desligado: volta ao comportamento antigo (stop 98, abaixo da entrada)",
+   len(mv32f) == 1 and abs(mv32f[0][2] - 98.0) < 1e-9, str(mv32f))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+# 32g. Entrada ausente na protecao (posicao antiga, backfill incompleto) ->
+# sem piso, sem crash: degrada pro trailing puro.
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-32", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
+eng32g = _liga_piso(_eng31())
+eng32g._update_perp_trailing_stop("BTC/USDT:USDT", _prot32(entry_price=0.0), 103.0)
+mv32g = [c for c in eng32g.client.calls if c[0] == "move_stop_loss"]
+ok("piso sem entry_price: degrada pro trailing puro (98) em vez de crashar",
+   len(mv32g) == 1 and abs(mv32g[0][2] - 98.0) < 1e-9, str(mv32g))
+protection_state.clear_protection("BTC/USDT:USDT")
+_reset_fake_perp_trailing()
+
+# 32i. PARIDADE com o backtester: a mesma regra tem que existir no replay,
+# senao a pesquisa mede uma estrategia e a producao roda outra -- erro que este
+# projeto ja' cometeu antes (ver "paridade do backtester", 21/07/2026). Aqui so'
+# o fio: o backtester usa a fee QUE ELE COBRA (self.fee_pct), nao a do YAML.
+from src.backtest.backtester import Backtester  # noqa: E402
+from src.backtest.backtester import Trade as _T32  # noqa: E402
+
+_cfg32 = copy.deepcopy(cfg)
+_cfg32["decision"]["deterministic"]["breakeven_after_fees"] = True
+_bt32 = Backtester(_cfg32, profile="swing", fee_pct=0.001)   # 0,1% por perna
+_tr32 = _T32(symbol="X", direction="long", entry_ts=0, entry_price=100.0,
+             size=1.0, stop_price=95.0, take_profit=None)
+_piso_bt = _bt32._piso_breakeven(_tr32)
+ok("paridade: backtester calcula o piso com a fee QUE ELE COBRA (0,1%), nao a do YAML",
+   _piso_bt is not None and abs(_piso_bt - breakeven_price(100.0, True, 0.001)) < 1e-12,
+   f"{_piso_bt}")
+_bt32_off = Backtester(copy.deepcopy(cfg), profile="swing", fee_pct=0.001)
+_bt32_off.cfg["decision"]["deterministic"]["breakeven_after_fees"] = False
+ok("paridade: backtester respeita o mesmo interruptor do YAML",
+   _bt32_off._piso_breakeven(_tr32) is None)
+# Fio ponta a ponta com o YAML REAL: o valor do interruptor e' decisao do Lucas
+# (hoje ligado) e nao cabe a um teste travar, mas o ENCANAMENTO cabe -- se
+# alguem renomear a chave, ou o engine parar de le-la, o piso some em silencio
+# e ninguem descobre ate' um trade fechar no vermelho que deveria ser zero.
+_det_real = cfg["decision"]["deterministic"]
+_eng_real = _eng31()          # le o risk_config.yaml de verdade
+_piso_real = _eng_real._piso_breakeven({"entry_price": 100.0}, "long")
+if _det_real.get("breakeven_after_fees"):
+    ok("YAML real -> engine: com o interruptor ligado, o piso e' calculado de verdade",
+       _piso_real is not None and _piso_real > 100.0, str(_piso_real))
+else:
+    ok("YAML real -> engine: com o interruptor desligado, nao existe piso",
+       _piso_real is None, str(_piso_real))
+ok("YAML real: as duas chaves do piso existem e sao do tipo certo",
+   isinstance(_det_real.get("breakeven_after_fees"), bool)
+   and isinstance(_det_real.get("breakeven_arm_r"), (int, float)),
+   str(_det_real))
+
+# 32j. Ponto de ARMAMENTO (breakeven_arm_r): com arm_r=1.0 o piso so' vale
+# depois de 1R a favor. Em +0,6R (preco 103 com trail 5) ele NAO pode armar --
+# e' o que separa "protege" de "aperta o stop pra dentro do ruido", que foi
+# exatamente o que a medicao mostrou custar 10,5 pontos percentuais.
+from src.strategy.signal import breakeven_armado  # noqa: E402
+_piso32j = breakeven_price(100.0, True, _f32)
+ok("arm_r: com 1.0R o piso NAO arma em +0,6R (ainda e' ruido perto da entrada)",
+   not breakeven_armado(103.0, 100.0, 5.0, _piso32j, True, 1.0))
+ok("arm_r: com 1.0R o piso arma em +1,1R (o preco andou de verdade)",
+   breakeven_armado(105.5, 100.0, 5.0, _piso32j, True, 1.0))
+ok("arm_r: com 0.0R arma assim que passa do breakeven (comportamento pedido)",
+   breakeven_armado(100.5, 100.0, 5.0, _piso32j, True, 0.0))
+ok("arm_r: nunca arma abaixo do proprio breakeven, nem com arm_r=0",
+   not breakeven_armado(100.05, 100.0, 5.0, _piso32j, True, 0.0))
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+FakePerpTrailing.TPSL_RESPONSE = {"id": "tpsl-32", "stop_trigger": 95.0,
+                                  "tp_trigger": None, "status": "pending"}
+eng32j = _liga_piso(_eng31(), arm_r=1.0)
+eng32j._update_perp_trailing_stop("BTC/USDT:USDT", _prot32(), 103.0)
+mv32j = [c for c in eng32j.client.calls if c[0] == "move_stop_loss"]
+ok("arm_r no motor: com 1.0R o stop vai pro trailing puro (98), o piso nao entra",
+   len(mv32j) == 1 and abs(mv32j[0][2] - 98.0) < 1e-9, str(mv32j))
+protection_state.clear_protection("BTC/USDT:USDT")
+_reset_fake_perp_trailing()
+
+
+# ---------- 33. COOLDOWN so' em stop com PREJUIZO (25/08/2026, pedido do Lucas,
+# junto com o piso de breakeven). Um stop que fecha NA ENTRADA OU ACIMA dela e'
+# a protecao funcionando, nao evidencia de que o simbolo esta' hostil -- acionar
+# cooldown ali pausaria o simbolo justamente por estar dando certo. Com
+# `consecutive_stops_trigger: 1`, sem esta distincao CADA saida no zero pausaria
+# o simbolo na hora.
+#
+# Simbolos distintos por caso de proposito: `consecutive_stops` e' persistido por
+# simbolo, entao reusar o mesmo faria um teste herdar a contagem do anterior. ----------
+engine_mod.BitgetClient = FakePerpClose
+
+
+def _eng33():
+    e = engine_mod.Engine(dry_run=False)
+    e.market_type = "perp"
+    e._open_symbols = set()
+    return e
+
+
+def _fecha33(symbol, tpsl_id, entrada, saida, side="long", tp=130.0):
+    _reset_fake_perp_close()
+    AUDIT.unlink(missing_ok=True)
+    protection_state.set_protection(
+        symbol, entry_price=entrada, take_profit=tp, stop_price=saida,
+        size=1.0, stop_id=tpsl_id, tp_id=None, side=side,
+        opened_ts=1_700_000_000_000)
+    FakePerpClose.ORDER_RESPONSES = {
+        tpsl_id: {"id": tpsl_id, "status": "closed", "filled": 1.0,
+                  "average": saida, "price": saida},
+    }
+    _eng33()._check_perp_exits()
+    return [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+
+
+# 33a. LONG, stop ACIMA da entrada (o piso de breakeven agindo): fecha como
+# stop_loss, mas o cooldown NAO arma.
+ev33a = _fecha33("ADA/USDT:USDT", "tpsl-33a", 100.0, 100.12)
+tc33a = [e for e in ev33a if e["event"] == "trade_closed"]
+ok("cooldown: stop ACIMA da entrada ainda e' classificado stop_loss (o stop foi quem disparou)",
+   len(tc33a) == 1 and tc33a[0]["reason"] == "stop_loss", str(tc33a))
+ok("cooldown: stop ACIMA da entrada NAO aciona cooldown",
+   not any(e["event"] == "cooldown_triggered" for e in ev33a), str(ev33a))
+ok("cooldown: a trilha registra POR QUE nao acionou (cooldown_skipped_no_loss)",
+   any(e["event"] == "cooldown_skipped_no_loss" and e["symbol"] == "ADA/USDT:USDT"
+       for e in ev33a), str(ev33a))
+
+# 33b. LONG, stop ABAIXO da entrada (prejuizo de verdade): aciona, como sempre.
+ev33b = _fecha33("DOT/USDT:USDT", "tpsl-33b", 100.0, 94.8)
+ok("cooldown: stop ABAIXO da entrada ACIONA o cooldown (regra de sempre, intacta)",
+   any(e["event"] == "cooldown_triggered" and e["symbol"] == "DOT/USDT:USDT"
+       for e in ev33b), str(ev33b))
+
+# 33c. SHORT: o sinal inverte. Fechar ABAIXO da entrada e' LUCRO em short.
+ev33c = _fecha33("LINK/USDT:USDT", "tpsl-33c", 100.0, 99.88, side="short", tp=70.0)
+ok("cooldown SHORT: stop ABAIXO da entrada e' lucro -> NAO aciona",
+   not any(e["event"] == "cooldown_triggered" for e in ev33c), str(ev33c))
+
+# 33d. SHORT com prejuizo real (fechou ACIMA da entrada) -> aciona.
+ev33d = _fecha33("AVAX/USDT:USDT", "tpsl-33d", 100.0, 105.0, side="short", tp=70.0)
+ok("cooldown SHORT: stop ACIMA da entrada e' prejuizo -> ACIONA",
+   any(e["event"] == "cooldown_triggered" and e["symbol"] == "AVAX/USDT:USDT"
+       for e in ev33d), str(ev33d))
+
+# 33e. Unidade em record_trade_close: no_loss=True e' NEUTRO -- nao incrementa
+# e nao zera. A distincao importa se `consecutive_stops_trigger` voltar a subir:
+# um stop no zero no meio de uma sequencia de perdas nao pode apagar a memoria
+# das perdas anteriores.
+from src.risk.risk_manager import RiskManager as _RM33  # noqa: E402
+_rm33 = _RM33(cfg)
+_rm33._cooldown["NEAR/USDT:USDT"] = {"consecutive_stops": 3, "cooldown_until": None,
+                                     "triggers_date": None, "triggers_today": 0}
+_rm33.record_trade_close("NEAR/USDT:USDT", "stop_loss", no_loss=True)
+ok("record_trade_close(no_loss=True) e' NEUTRO: nao incrementa nem zera a sequencia",
+   _rm33._cooldown["NEAR/USDT:USDT"]["consecutive_stops"] == 3,
+   str(_rm33._cooldown["NEAR/USDT:USDT"]))
+_rm33.record_trade_close("NEAR/USDT:USDT", "take_profit")
+ok("record_trade_close(take_profit) continua ZERANDO a sequencia (comportamento antigo)",
+   _rm33._cooldown["NEAR/USDT:USDT"]["consecutive_stops"] == 0)
+
+# 33f. REGRESSAO do bug achado em 25/08/2026 analisando a sessao ao vivo:
+# `_persist_peak_only` (dentro de _update_perp_trailing_stop) repersistia a
+# protecao SEM repassar opened_ts, e o default None APAGAVA a ancora temporal.
+# Roda a cada avanco de pico, entao o campo morria no 1o ou 2o ciclo de
+# qualquer posicao. Cadeia: sem ancora, fetch_last_close_fill se recusa a
+# responder -> todo fechamento vira external_close_unconfirmed -> como so'
+# reason="stop_loss" alimenta o cooldown, o freio ficava DESARMADO pra sempre.
+engine_mod.BitgetClient = FakePerpTrailing
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+prot33f = {"entry_price": 100.0, "take_profit": 130.0, "stop_price": 95.0,
+           "size": 2.0, "stop_id": "tpsl-33f", "tp_id": None, "side": "long",
+           "profile": "swing", "trailing": True, "trail_distance": 5.0,
+           "peak_price": 100.0, "opened_ts": 1_700_000_000_000}
+protection_state.set_protection(
+    "FTM/USDT:USDT", entry_price=100.0, take_profit=130.0, stop_price=95.0,
+    size=2.0, stop_id="tpsl-33f", tp_id=None, side="long", profile="swing",
+    trailing=True, trail_distance=5.0, peak_price=100.0,
+    opened_ts=1_700_000_000_000)
+eng33f = _eng31()
+eng33f._update_perp_trailing_stop("FTM/USDT:USDT", prot33f, 100.05)  # so' avanca o pico
+prot33f_saved = protection_state.load().get("FTM/USDT:USDT")
+ok("regressao: avanco de pico SEM mover o stop preserva opened_ts (era apagado)",
+   prot33f_saved is not None and prot33f_saved.get("opened_ts") == 1_700_000_000_000,
+   str(prot33f_saved))
+ok("regressao: o pico foi mesmo persistido (o teste exercita o caminho certo)",
+   prot33f_saved.get("peak_price") == 100.05, str(prot33f_saved))
+protection_state.clear_protection("FTM/USDT:USDT")
+_reset_fake_perp_trailing()
+
+
 engine_mod.BitgetClient = FakeEthQuebrado
 
 

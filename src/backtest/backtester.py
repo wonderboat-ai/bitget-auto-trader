@@ -21,7 +21,8 @@ from src.data.market_data import compute_indicators, snapshot_from_df
 from src.logger import get_logger
 from src.risk.risk_manager import PortfolioState, RiskManager
 from src.strategy.deterministic import DeterministicStrategy
-from src.strategy.signal import TRAIL_MIN_STEP_PCT, Direction, Signal
+from src.strategy.signal import (TRAIL_MIN_STEP_PCT, Direction, Signal,
+                                 breakeven_armado, breakeven_price)
 
 log = get_logger("backtester")
 
@@ -292,20 +293,54 @@ class Backtester:
         # análogo do "preço atual" do ciclo). O pico persiste mesmo quando o
         # stop não move (paridade com o live, que grava o pico no arquivo).
         if result is None and trade.trailing and trade.trail_distance:
-            min_step = float(row["close"]) * TRAIL_MIN_STEP_PCT
+            close = float(row["close"])
+            min_step = close * TRAIL_MIN_STEP_PCT
+            piso = self._piso_breakeven(trade)
             if trade.direction == Direction.LONG.value:
                 peak = max(trade.peak_price or trade.entry_price, high)
                 new_stop = peak - trade.trail_distance
+                # Piso de breakeven, espelhando engine._update_perp_trailing_stop.
+                # A condição extra `piso < close` é o análogo do guard do live
+                # ("nunca armar stop em cima do mercado"): lá o preço observado é
+                # o do ciclo, aqui o proxy é o close do candle. Sem ela o replay
+                # ficaria OTIMISTA — subiria o stop pro piso usando o HIGH do
+                # candle e o cobraria contra o low do candle seguinte, coisa que
+                # o live não faz porque nunca chega a mover.
+                if (piso is not None and piso > new_stop and piso < close
+                        and breakeven_armado(peak, trade.entry_price,
+                                             trade.trail_distance, piso, True, self._arm_r())):
+                    new_stop = piso
                 if new_stop > trade.stop_price + min_step:
                     trade.stop_price = new_stop
                 trade.peak_price = peak
             else:  # SHORT: o "pico" é o fundo; o stop desce travando lucro
                 trough = min(trade.peak_price or trade.entry_price, low)
                 new_stop = trough + trade.trail_distance
+                if (piso is not None and piso < new_stop and piso > close
+                        and breakeven_armado(trough, trade.entry_price,
+                                             trade.trail_distance, piso, False, self._arm_r())):
+                    new_stop = piso
                 if new_stop < trade.stop_price - min_step:
                     trade.stop_price = new_stop
                 trade.peak_price = trough
         return result
+
+    def _arm_r(self) -> float:
+        det = ((self.cfg.get("decision") or {}).get("deterministic") or {})
+        return float(det.get("breakeven_arm_r", 0.0) or 0.0)
+
+    def _piso_breakeven(self, trade: Trade) -> float | None:
+        """Igual ao do engine, com uma diferença deliberada: a taxa usada é a
+        `self.fee_pct` que ESTE backtest de fato cobra em `_close_at`, não a
+        `taker_fee_pct` do YAML. Misturar as duas produziria um piso que não
+        fecha no zero dentro da própria simulação — o replay diria "saiu no
+        zero" com o equity mostrando outra coisa."""
+        det = ((self.cfg.get("decision") or {}).get("deterministic") or {})
+        if not det.get("breakeven_after_fees"):
+            return None
+        return breakeven_price(trade.entry_price,
+                               trade.direction == Direction.LONG.value,
+                               self.fee_pct)
 
     def _close_at(self, trade: Trade, price: float, ts: int, reason: str) -> float:
         gross = (price - trade.entry_price) * trade.size

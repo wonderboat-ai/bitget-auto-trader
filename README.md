@@ -6,11 +6,12 @@
 > como clone completo do `wonderboat-ai/bybit-auto-trader` (código +
 > histórico). **O port está feito**: `src/exchange/bitget_client.py`
 > substitui o client da Bybit, `engine.py`/`executor.py` foram adaptados pro
-> modelo de proteção da Bitget, e a suíte de testes foi reescrita — 194/194
-> verde. O motor **já operou ao vivo com dinheiro real** (desde 22/08/2026),
+> modelo de proteção da Bitget, e a suíte de testes foi reescrita — **252/252
+> verde** (232 `test_smoke.py` + 20 `test_ciclo.py`). O motor **já operou ao vivo com dinheiro real** (desde 22/08/2026),
 > abrindo posições de verdade em BTC/ETH/SOL/BNB/XRP — ver `CLAUDE.md` pro
-> estado exato agora, incluindo 2 bugs reais de produção achados e corrigidos
-> ao vivo (fechamento fantasma + trailing travado, sessão 24-25/08). Boa parte
+> estado exato agora, incluindo 3 bugs reais de produção achados e corrigidos
+> ao vivo (fechamento fantasma + trailing travado em 24-25/08; `opened_ts`
+> apagado, que deixava o cooldown desarmado, em 25/08). Boa parte
 > do texto abaixo (arquitetura, camadas, MCP) é idêntica à do projeto original
 > por design — a mudança real foi só em COMO o sistema fala com a exchange,
 > não na filosofia de risco.
@@ -53,10 +54,27 @@ o sizing; o executor só envia ordens já aprovadas.
 > Bybit (fee/R alto demais em stops apertados). O Claude entra na geração de
 > sinal só na Fase 3.
 >
+> **Novo em 25/08/2026 (noite) — gestão de saída:** o trailing ganhou um
+> **piso de breakeven**. Assim que o pico passa do preço em que a operação
+> fecha no zero *já pagas as duas taxas* (`entrada×(1+f)/(1−f)`, +0,12% com fee
+> de 0,06%), o stop nunca mais desce abaixo desse ponto — um trade que ficou
+> positivo não fecha negativo. E o **cooldown passou a ignorar stop sem
+> prejuízo**: só stop ABAIXO da entrada pausa o símbolo; sair no piso não pausa
+> nada (evento `cooldown_skipped_no_loss` na trilha).
+>
+> ⚠️ **O piso foi MEDIDO antes de ligar, e a medição foi desfavorável**: em 3
+> anos de candles da própria Bitget, ele custa ~10,5 pontos percentuais de
+> retorno mediano (churn: +55% de trades, alvos atingidos caem). Está ligado
+> por decisão explícita do Lucas, que prioriza não perder no trade individual —
+> a tabela completa e o porquê estrutural estão comentados dentro do
+> `config/risk_config.yaml`. Desligar é uma palavra (`breakeven_after_fees`).
+>
 > **Motor operacional desde 22/08/2026**, com trades reais em dinheiro real
-> — 2 bugs de produção achados e corrigidos ao vivo nesta janela (fechamento
+> — 3 bugs de produção achados e corrigidos ao vivo (fechamento
 > fantasma por falha de reconfirmação de posição perp, trailing permanentemente
-> travado por endpoint errado). Ver `CLAUDE.md` pro estado exato agora.
+> travado por endpoint errado, e — 25/08 — o `opened_ts` apagado pelo trailing,
+> que mantinha o **cooldown desarmado desde sempre** nesta exchange). Ver
+> `CLAUDE.md` pro estado exato agora.
 > Comando "trader status" (skill em `.claude/skills/trader-status/`) sempre
 > responde o status atual e nunca liga o motor sozinho — só entrega o comando
 > pro Lucas rodar.
@@ -105,10 +123,10 @@ Projeto Auto-trader/
 │   ├── exchange/bitget_client.py  # wrapper CCXT (só fala com a exchange; UTA, tpsl única)
 │   ├── data/market_data.py        # snapshot + indicadores (EMA/RSI/ATR)
 │   ├── context/providers.py       # macro/on-chain/derivativos (dossiê 3x/dia + Bitget direto, decisão #G — inertes até a Fase 3 ligar)
-│   ├── strategy/signal.py         # contrato Signal (fronteira decisão↔risco)
-│   ├── strategy/deterministic.py  # estratégia Fase 1 (sem LLM; trailing stop + take-profit fixo convivem em produção)
+│   ├── strategy/signal.py         # contrato Signal + breakeven_price/breakeven_armado (piso do trailing)
+│   ├── strategy/deterministic.py  # estratégia Fase 1 (sem LLM; trailing + TP fixo convivem)
 │   ├── strategy/llm_strategy.py   # camada Claude (Fase 3, pronta/endurecida e desligada)
-│   ├── risk/risk_manager.py       # guardrails + veto + kill switch + cooldown por símbolo
+│   ├── risk/risk_manager.py       # guardrails + veto + kill switch + cooldown (só em stop com prejuízo)
 │   ├── execution/executor.py      # ordens idempotentes + stop obrigatório
 │   ├── supervision/state_reader.py # leitura de estado para o MCP
 │   ├── supervision/restart_policy.py # política de restart do supervisor.py
