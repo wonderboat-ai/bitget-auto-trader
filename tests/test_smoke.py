@@ -2662,6 +2662,188 @@ _reset_fake_perp_trailing()
 engine_mod.BitgetClient = FakeEthQuebrado
 
 
+# ---------- 36. BUG (30/08/2026, achado numa revisão adversarial do plano de
+# melhorias de edge — pré-existente, não relacionado ao diff daquela sessão):
+# clear_protection() podia falhar (I/O transitório em spot_protections*.json —
+# permissão, antivírus, disco) DEPOIS de uma reconciliação perp bem-sucedida
+# (trade_closed já auditado, record_trade_close já chamado). O "finally"
+# antigo só logava um aviso, sem retentar nem marcar nada. No ciclo seguinte,
+# _check_perp_exits relia a MESMA proteção (mesmo stop_id/tpsl_id) — e a
+# Bitget responde status="closed" pra uma tpsl disparada PRA SEMPRE, nunca
+# apaga a ordem — então _handle_perp_position_closed rodava DE NOVO pro MESMO
+# trade: 2º trade_closed na trilha, 2ª chamada a record_trade_close (PnL/fee
+# duplicados em qualquer agregação, cooldown incrementado/escalado duas vezes
+# pro mesmo stop — record_trade_close não é idempotente por id de trade).
+# Fix: `protection_state.mark_reconciled()` marca o trade (por stop_id) quando
+# a limpeza falha depois de reconciliar; um ciclo futuro que encontre o MESMO
+# trade_key só retenta a limpeza, nunca re-audita. O loop de TRAILING também
+# precisa respeitar essa marca (36c) — sem isso, um avanço de pico nesse
+# intervalo reescreveria a proteção via set_protection() (que não conhece o
+# campo `_reconciled_trade_key`) e apagaria o marcador, reabrindo a janela do
+# bug assim que a limpeza conseguisse. ----------
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("DUPCHK/USDT:USDT", entry_price=100.0, take_profit=110.0,
+                                stop_price=95.0, size=1.0, stop_id="tpsl-36a", tp_id=None)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-36a": {"id": "tpsl-36a", "status": "closed", "filled": 1.0,
+                 "average": 94.5, "price": 94.5},
+}
+engine_mod.BitgetClient = FakePerpClose
+eng36 = engine_mod.Engine(dry_run=False)
+eng36.market_type = "perp"
+eng36._open_symbols = set()
+
+_orig_clear_protection = protection_state.clear_protection
+_clear36_calls = {"n": 0}
+
+
+def _clear36_falha_sempre(symbol):
+    _clear36_calls["n"] += 1
+    raise OSError("falha de I/O simulada (antivirus/disco)")
+
+
+protection_state.clear_protection = _clear36_falha_sempre
+
+# Ciclo N: reconcilia com sucesso, mas a LIMPEZA falha.
+eng36._check_perp_exits()
+ev36_1 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc36_1 = [e for e in ev36_1 if e["event"] == "trade_closed" and e["symbol"] == "DUPCHK/USDT:USDT"]
+ok("bug dup-close: 1o ciclo reconcilia e audita trade_closed normalmente",
+   len(tc36_1) == 1 and tc36_1[0]["reason"] == "stop_loss", str(tc36_1))
+cd36_1 = [e for e in ev36_1 if e["event"] == "cooldown_triggered" and e["symbol"] == "DUPCHK/USDT:USDT"]
+ok("bug dup-close: 1o ciclo alimenta o cooldown 1x (record_trade_close chamado 1x)",
+   len(cd36_1) == 1 and cd36_1[0]["trigger_number_today"] == 1, str(cd36_1))
+prot36_after1 = protection_state.load().get("DUPCHK/USDT:USDT")
+ok("bug dup-close: limpeza falhou -> protecao ainda no disco, MARCADA reconciliada",
+   prot36_after1 is not None and prot36_after1.get("_reconciled_trade_key") == "tpsl-36a",
+   str(prot36_after1))
+
+# Ciclo N+1: limpeza CONTINUA falhando (antivírus/disco ainda bloqueado) --
+# _check_perp_exits precisa reconhecer o trade_key já reconciliado e SÓ
+# retentar a limpeza, nunca re-emitir trade_closed/record_trade_close.
+eng36._check_perp_exits()
+ev36_2 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc36_2 = [e for e in ev36_2 if e["event"] == "trade_closed" and e["symbol"] == "DUPCHK/USDT:USDT"]
+ok("bug dup-close (FIX): 2o ciclo NAO re-audita trade_closed pro MESMO trade",
+   len(tc36_2) == 1, str(tc36_2))
+cd36_2 = [e for e in ev36_2 if e["event"] == "cooldown_triggered" and e["symbol"] == "DUPCHK/USDT:USDT"]
+ok("bug dup-close (FIX): 2o ciclo NAO chama record_trade_close de novo (cooldown nao duplica)",
+   len(cd36_2) == 1, str(cd36_2))
+ok("bug dup-close: 2a tentativa de limpeza foi feita (fix retenta, nao desiste)",
+   _clear36_calls["n"] == 2, str(_clear36_calls))
+prot36_after2 = protection_state.load().get("DUPCHK/USDT:USDT")
+ok("bug dup-close: marcador sobrevive intacto enquanto a limpeza continua falhando",
+   prot36_after2 is not None and prot36_after2.get("_reconciled_trade_key") == "tpsl-36a",
+   str(prot36_after2))
+
+# Ciclo N+2: I/O se recupera -> limpeza finalmente sucede, protecao some, e
+# AINDA ASSIM sem re-auditar.
+protection_state.clear_protection = _orig_clear_protection
+eng36._check_perp_exits()
+ev36_3 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc36_3 = [e for e in ev36_3 if e["event"] == "trade_closed" and e["symbol"] == "DUPCHK/USDT:USDT"]
+ok("bug dup-close: quando a limpeza finalmente sucede, continua SEM re-auditar",
+   len(tc36_3) == 1, str(tc36_3))
+ok("bug dup-close: protecao finalmente limpa do disco", "DUPCHK/USDT:USDT" not in protection_state.load())
+_reset_fake_perp_close()
+
+# 36b. regressão explícita da seção 30f: erro REAL na reconciliação (não
+# relacionado a I/O da limpeza) continua limpando a proteção sem marcar nada
+# — este fix não pode fazer um símbolo com erro persistente ficar preso pra
+# sempre em protection_state.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("BADCLOSE/USDT:USDT", entry_price=1.0, take_profit=1.2,
+                                stop_price=0.9, size=10.0, stop_id="tpsl-36b", tp_id=None)
+_prot36b = protection_state.load()
+_prot36b["BADCLOSE/USDT:USDT"]["size"] = "nao-e-numero"  # corrompe -> TypeError no calculo de pnl
+protection_state._save(_prot36b)
+eng36b = engine_mod.Engine(dry_run=False)
+eng36b.market_type = "perp"
+eng36b._open_symbols = set()
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-36b": {"id": "tpsl-36b", "status": "closed", "filled": 10.0,
+                 "average": 0.89, "price": 0.89},
+}
+eng36b._check_perp_exits()
+ok("bug dup-close: erro real na reconciliacao ainda limpa a protecao (regressao da 30f)",
+   "BADCLOSE/USDT:USDT" not in protection_state.load())
+ev36b = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+ok("bug dup-close: erro real continua auditado como symbol_cycle_error",
+   any(e["event"] == "symbol_cycle_error" and e["symbol"] == "BADCLOSE/USDT:USDT" for e in ev36b),
+   str(ev36b))
+_reset_fake_perp_close()
+
+# 36c. o loop de TRAILING (mesmo _check_perp_exits, sobre
+# open_symbols|self._open_symbols) não pode reescrever uma proteção já
+# reconciliada — set_protection() não conhece _reconciled_trade_key e a
+# apagaria, reabrindo a janela do bug assim que a limpeza conseguisse.
+_reset_fake_perp_trailing()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("DUPTRAIL/USDT:USDT", entry_price=100.0, take_profit=130.0,
+                                stop_price=95.0, size=2.0, stop_id="tpsl-36c", tp_id=None,
+                                side="long", profile="swing", trailing=True,
+                                trail_distance=5.0, peak_price=100.0)
+FakePerpTrailing.ORDER_RESPONSES = {
+    "tpsl-36c": {"id": "tpsl-36c", "status": "closed", "filled": 2.0,
+                 "average": 94.7, "price": 94.7},
+}
+# Preço ligeiramente acima do pico salvo: avança o pico, mas fica abaixo do
+# passo mínimo de trailing (TRAIL_MIN_STEP_PCT) -- exatamente o ramo
+# ("not improved" -> _persist_peak_only) que chama set_protection() ANTES de
+# qualquer confirmação contra a exchange, sem o guard novo.
+FakePerpTrailing.TICKER_LAST = 100.001
+engine_mod.BitgetClient = FakePerpTrailing
+eng36c = engine_mod.Engine(dry_run=False)
+eng36c.market_type = "perp"
+eng36c._open_symbols = {"DUPTRAIL/USDT:USDT"}  # stale (ciclo anterior via como aberto)
+
+_clear36c_calls = {"n": 0}
+
+
+def _clear36c_falha(symbol):
+    _clear36c_calls["n"] += 1
+    raise OSError("falha de I/O simulada")
+
+
+protection_state.clear_protection = _clear36c_falha
+
+eng36c._check_perp_exits(open_symbols=set())  # fresco: fechou de verdade
+ev36c_1 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc36c_1 = [e for e in ev36c_1 if e["event"] == "trade_closed" and e["symbol"] == "DUPTRAIL/USDT:USDT"]
+ok("bug dup-close + trailing: reconciliacao normal mesmo com trailing=True",
+   len(tc36c_1) == 1, str(tc36c_1))
+prot36c_1 = protection_state.load().get("DUPTRAIL/USDT:USDT")
+ok("bug dup-close + trailing: marcado reconciliado (trailing NAO clobberou no mesmo ciclo)",
+   prot36c_1 is not None and prot36c_1.get("_reconciled_trade_key") == "tpsl-36c", str(prot36c_1))
+ok("bug dup-close + trailing: trailing NAO consultou o preco de um trade ja reconciliado",
+   not any(c[0] == "fetch_ticker" and c[1] == "DUPTRAIL/USDT:USDT" for c in eng36c.client.calls),
+   str(eng36c.client.calls))
+
+# Ciclo seguinte: limpeza CONTINUA falhando, self._open_symbols (stale) ainda
+# inclui o símbolo -- sem o guard do trailing, este seria o ciclo que
+# clobberia o marcador via _persist_peak_only.
+eng36c._check_perp_exits(open_symbols=set())
+ev36c_2 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc36c_2 = [e for e in ev36c_2 if e["event"] == "trade_closed" and e["symbol"] == "DUPTRAIL/USDT:USDT"]
+ok("bug dup-close + trailing (FIX): 2o ciclo nao re-audita (guard do trailing segura)",
+   len(tc36c_2) == 1, str(tc36c_2))
+prot36c_2 = protection_state.load().get("DUPTRAIL/USDT:USDT")
+ok("bug dup-close + trailing (FIX): marcador SOBREVIVE ao 2o ciclo (nao foi apagado)",
+   prot36c_2 is not None and prot36c_2.get("_reconciled_trade_key") == "tpsl-36c", str(prot36c_2))
+ok("bug dup-close + trailing: trailing continua sem tocar a exchange no trade morto",
+   not any(c[0] == "move_stop_loss" for c in eng36c.client.calls), str(eng36c.client.calls))
+
+protection_state.clear_protection = _orig_clear_protection
+eng36c._check_perp_exits(open_symbols=set())
+ok("bug dup-close + trailing: quando a limpeza finalmente sucede, protecao some do disco",
+   "DUPTRAIL/USDT:USDT" not in protection_state.load())
+protection_state.clear_protection("DUPTRAIL/USDT:USDT")  # no-op se ja sumiu, seguro
+_reset_fake_perp_trailing()
+engine_mod.BitgetClient = FakeEthQuebrado
+
+
 print()
 fails = [n for n, c in PASS if not c]
 print(f"{len(PASS) - len(fails)}/{len(PASS)} testes passaram")

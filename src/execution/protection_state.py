@@ -179,6 +179,37 @@ def clear_protection(symbol: str) -> None:
         _save(protections)
 
 
+def mark_reconciled(symbol: str, trade_key: str) -> None:
+    """Marca a proteção de `symbol` como já reconciliada para o trade
+    identificado por `trade_key` — o `stop_id`/tpsl_id da proteção, estável
+    pela vida inteira de uma posição perp mesmo depois de moves de trailing
+    (a Bitget preserva o mesmo orderId através de `move_stop_loss`/
+    `edit_order`, medido ao vivo em 20/08/2026).
+
+    Usada só quando `clear_protection()` falha DEPOIS de uma reconciliação de
+    fechamento perp já ter sido auditada (`trade_closed` + `record_trade_close`
+    já rodaram) — ver `engine.py:_check_perp_exits`. Sem isto, uma falha de
+    I/O transitória (antivírus, disco) fazia o ciclo SEGUINTE encontrar a
+    MESMA proteção (mesmo stop_id, e a Bitget responde `status: "closed"`
+    pra essa ordem PRA SEMPRE — nunca apaga uma tpsl disparada) e reconciliar
+    o MESMO trade outra vez: `trade_closed` duplicado na trilha e
+    `record_trade_close` chamado 2x pro mesmo fechamento — PnL/fee duplicados
+    em qualquer agregação sobre a trilha, cooldown incrementado/escalado duas
+    vezes pro mesmo stop (achado 30/08/2026, revisão adversarial do plano de
+    melhorias de edge).
+
+    Mutação PARCIAL do dict já existente — NUNCA via `set_protection()`, que
+    reescreve o registro INTEIRO a partir dos kwargs recebidos e apagaria
+    silenciosamente este campo se um chamador não o repassasse (mesma classe
+    do bug #51 — `opened_ts` perdido no trailing por um `set_protection` que
+    esqueceu de repassar o campo). Símbolo sem registro (já limpo por outra
+    via, ou nunca existiu) é no-op silencioso: nada pra marcar."""
+    protections = load()
+    if symbol in protections:
+        protections[symbol]["_reconciled_trade_key"] = trade_key
+        _save(protections)
+
+
 def backfill_from_audit(symbol: str) -> dict | None:
     """Reconstrói a proteção a partir do último `order_executed` da trilha.
 

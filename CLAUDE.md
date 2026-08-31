@@ -1,5 +1,53 @@
 # CLAUDE.md — Bitget Auto Trader (CLONE de 2026-08-20 — MOTOR OPERACIONAL, 5 SÍMBOLOS, 3 BUGS REAIS CORRIGIDOS AO VIVO, 1 PENDENTE)
 
+> ## ✅ SESSÃO 30/08/2026 — bug #52: trade_closed duplicado se a limpeza de protection_state falhar depois de reconciliar um fechamento perp
+>
+> Achado por Claude numa revisão adversarial do
+> `research/PLANO-2026-08-30-melhorias-edge.md` — bug PRÉ-EXISTENTE, não
+> relacionado ao diff daquela sessão. Investigado, corrigido e testado com o
+> **motor PARADO**, de dentro de um **worktree git isolado** (branch separada,
+> sem `state/`/`logs/` reais — path completamente independente do checkout ao
+> vivo). Nenhuma mudança chegou a tocar o motor em produção; só entra em
+> vigor no próximo `engine_start`, e religar `--live` continua sendo sempre
+> decisão do Lucas.
+>
+> **A causa**: `_check_perp_exits` reconciliava um fechamento perp real
+> (`trade_closed` auditado, `record_trade_close` chamado — cooldown
+> alimentado) e só DEPOIS tentava `protection_state.clear_protection()`. Se
+> essa limpeza falhasse (I/O transitório — antivírus, disco, permissão), o
+> código só logava um aviso: nunca retentava, nunca marcava nada. Como a
+> Bitget responde `status: "closed"` pra uma tpsl disparada **pra sempre**
+> (nunca apaga a ordem), o ciclo seguinte encontrava a MESMA proteção (mesmo
+> `stop_id`), reconfirmava a MESMA tpsl já fechada, e reconciliava o MESMO
+> trade OUTRA VEZ — 2º `trade_closed` idêntico na trilha, 2ª chamada a
+> `record_trade_close` (que não é idempotente por id de trade: incrementa/
+> reseta a sequência de cooldown por CHAMADA, não por trade). Efeito real:
+> PnL/fee duplicados em qualquer agregação sobre a trilha, e o cooldown do
+> símbolo reacionado e ESCALADO (30min → 60min) pelo MESMO stop, sem um
+> segundo prejuízo de verdade ter acontecido.
+>
+> **Reproduzido isoladamente ANTES do fix** (revertendo só `engine.py` e
+> rodando os testes novos): o 2º ciclo produzia de fato o `trade_closed`
+> duplicado e um `cooldown_triggered` com `trigger_number_today: 2` —
+> duplicação MEDIDA, não hipotética. Depois do fix, os mesmos testes provam
+> que só o 1º ciclo audita, e os ciclos seguintes só retentam a limpeza.
+>
+> **Fix, três peças** (detalhe técnico completo no bug #52 do catálogo
+> abaixo): (1) `protection_state.mark_reconciled()`, uma mutação PARCIAL do
+> registro — nunca via `set_protection()`, que reescreveria o dict inteiro e
+> apagaria o marcador em silêncio, exatamente a armadilha que o bug #51 já
+> tinha registrado (e cuja lição — "um terceiro bug desta família pede
+> merge-por-default" — foi aplicada aqui de propósito); (2) `_check_perp_exits`
+> ganhou um guard de idempotência por `stop_id` no topo do loop de
+> reconciliação; (3) o loop de TRAILING (mesma função) ganhou o MESMO guard,
+> porque ele podia reescrever a proteção já reconciliada via
+> `_persist_peak_only` e apagar o marcador antes mesmo da limpeza ter
+> qualquer chance de suceder — achado só ao escrever o teste de regressão,
+> não fazia parte do relato original.
+>
+> Suíte cresceu pra **270/270** (250 `test_smoke.py` + 20 `test_ciclo.py`,
+> +18 checks novos na seção 36). Nenhuma regressão nos 252 checks anteriores.
+
 > ## ✅ SESSÃO 25/08/2026 (noite) — piso de breakeven no trailing, cooldown só em prejuízo, e o bug que mantinha o cooldown desarmado desde sempre
 >
 > Três mudanças no MOTOR (risco/execução), todas com o motor parado, todas
@@ -3789,6 +3837,66 @@ da suíte — nenhuma contaminação residual.
     port da Bitget teve que consertar em 20/08). Se um terceiro aparecer, a
     resposta certa deixa de ser "lembrar de repassar" e passa a ser mudar a
     assinatura para merge-por-default.
+
+## Bug corrigido em 30/08 (não reintroduzir)
+
+52. **`_check_perp_exits`: `clear_protection()` podia falhar DEPOIS de uma
+    reconciliação perp bem-sucedida, e o próximo ciclo reconciliava o MESMO
+    trade outra vez — `trade_closed` duplicado + cooldown reacionado/escalado
+    pro mesmo stop.** Achado numa revisão adversarial do
+    `research/PLANO-2026-08-30-melhorias-edge.md` (bug pré-existente, não
+    relacionado ao diff daquela sessão). Quando `_handle_perp_position_closed`
+    já tinha auditado `trade_closed` e chamado `record_trade_close`, o
+    `finally` só tentava `protection_state.clear_protection(symbol)` e
+    LOGAVA um aviso se falhasse — nunca retentava, nunca marcava nada. Se
+    essa escrita falhasse (I/O transitório em `spot_protections*.json` —
+    antivírus, disco, permissão), o símbolo ficava no arquivo com o MESMO
+    `stop_id`. E a Bitget responde `status: "closed"` pra uma tpsl disparada
+    **pra sempre** — nunca apaga a ordem. Consequência: o ciclo seguinte
+    reconfirmava a MESMA tpsl já fechada e reconciliava o MESMO trade DE
+    NOVO — 2º `trade_closed` na trilha, 2ª chamada a `record_trade_close`
+    (que não é idempotente por id de trade: incrementa/reseta a sequência de
+    cooldown por CHAMADA). PnL/fee duplicados em qualquer agregação sobre a
+    trilha; cooldown do símbolo reacionado e escalado (30min → 60min) pelo
+    MESMO stop.
+    **Reproduzido isoladamente antes do fix**: revertendo só `engine.py` e
+    rodando os testes novos (seção 36 de `test_smoke.py`), o 2º ciclo
+    produzia de fato um `trade_closed` idêntico repetido e um
+    `cooldown_triggered` com `trigger_number_today: 2` — duplicação medida,
+    não hipotética.
+    **Fix, três peças**: (1) `protection_state.mark_reconciled(symbol,
+    trade_key)` (novo) grava `_reconciled_trade_key` no registro existente
+    por MUTAÇÃO PARCIAL — nunca via `set_protection()`, que reescreve o dict
+    inteiro a partir dos kwargs recebidos e apagaria o campo em silêncio
+    (aplicando direto a lição que o bug #51 deixou registrada: "se um
+    terceiro bug desta família aparecer, mudar pra merge-por-default" — aqui
+    o merge-por-default veio na forma de uma função dedicada de mutação
+    parcial, em vez de sobrecarregar `set_protection`); (2) `_check_perp_exits`
+    agora checa, antes de reconfirmar a tpsl, se `stop_id` já bate com
+    `_reconciled_trade_key` — se sim, só RETENTA `clear_protection()`, nunca
+    re-audita; quando a reconciliação sucede mas a limpeza falha, marca o
+    trade em vez de só avisar; (3) achado ao implementar: o loop de TRAILING
+    (mesma função, roda logo depois, sobre `open_symbols | self._open_symbols`)
+    podia reescrever essa MESMA proteção via `set_protection()` só por
+    matemática de preço (`_persist_peak_only`, ANTES de qualquer confirmação
+    contra a exchange) — isso apagaria o marcador e reabriria a janela do bug
+    assim que a limpeza conseguisse. Guard equivalente adicionado lá.
+    **Comportamento preservado de propósito** (regressão explícita, seção
+    34b): um erro REAL na reconciliação (dado corrompido etc. — cenário já
+    coberto pela seção 30f) continua limpando a proteção sem travar o símbolo
+    pra sempre; só NÃO marca como reconciliado nesse caso, porque não há
+    garantia de que o `trade_closed` chegou a ser auditado antes da exceção.
+    **Opção descartada**: inverter a ordem (limpar `protection_state` antes
+    de auditar). Rejeitada porque, se o processo morresse entre as duas
+    operações, o fechamento nunca seria contado — perda silenciosa de
+    PnL/cooldown, pior que duplicar com retry, e contrária à filosofia já
+    estabelecida no projeto de nunca decidir fechamento sob incerteza (bugs
+    #27/#29/#36).
+    Suíte cresceu pra **270/270** (250 `test_smoke.py` + 20 `test_ciclo.py`,
+    +18 checks novos na seção 36), rodada de dentro de um worktree git
+    isolado (sem `state/`/`logs/` reais, `.env` só com credenciais
+    placeholder — nenhuma chamada de rede de verdade, tudo fake). Motor ao
+    vivo não foi tocado — o fix só vale no próximo `engine_start`.
 
 ## Estado exato — 21/07 ~21:25 UTC (investigação do whipsaw ETH + cooldown)
 
