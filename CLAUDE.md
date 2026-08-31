@@ -46,7 +46,7 @@
 > não fazia parte do relato original.
 >
 > Suíte cresceu pra **270/270** (250 `test_smoke.py` + 20 `test_ciclo.py`,
-> +18 checks novos na seção 34). Nenhuma regressão nos 252 checks anteriores.
+> +18 checks novos na seção 36). Nenhuma regressão nos 252 checks anteriores.
 
 > ## ✅ SESSÃO 25/08/2026 (noite) — piso de breakeven no trailing, cooldown só em prejuízo, e o bug que mantinha o cooldown desarmado desde sempre
 >
@@ -3860,7 +3860,7 @@ da suíte — nenhuma contaminação residual.
     trilha; cooldown do símbolo reacionado e escalado (30min → 60min) pelo
     MESMO stop.
     **Reproduzido isoladamente antes do fix**: revertendo só `engine.py` e
-    rodando os testes novos (seção 34 de `test_smoke.py`), o 2º ciclo
+    rodando os testes novos (seção 36 de `test_smoke.py`), o 2º ciclo
     produzia de fato um `trade_closed` idêntico repetido e um
     `cooldown_triggered` com `trigger_number_today: 2` — duplicação medida,
     não hipotética.
@@ -3893,7 +3893,7 @@ da suíte — nenhuma contaminação residual.
     estabelecida no projeto de nunca decidir fechamento sob incerteza (bugs
     #27/#29/#36).
     Suíte cresceu pra **270/270** (250 `test_smoke.py` + 20 `test_ciclo.py`,
-    +18 checks novos na seção 34), rodada de dentro de um worktree git
+    +18 checks novos na seção 36), rodada de dentro de um worktree git
     isolado (sem `state/`/`logs/` reais, `.env` só com credenciais
     placeholder — nenhuma chamada de rede de verdade, tudo fake). Motor ao
     vivo não foi tocado — o fix só vale no próximo `engine_start`.
