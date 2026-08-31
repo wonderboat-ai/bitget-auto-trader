@@ -481,6 +481,17 @@ class Engine:
 
         entry_price = protection.get("entry_price") or 0.0
         size = protection.get("size")
+        # entry_size (30/08/2026, achado da revisão adversarial da Fase 0):
+        # SNAPSHOT do tamanho de ENTRADA, tirado ANTES de `size` poder ser
+        # reduzido mais abaixo pra `filled_qty` (fill parcial confirmado no
+        # fechamento, tpsl_order_fill ou close_trade_fill). fee_entry_usdt
+        # precisa do tamanho que foi ABERTO (a fee de entrada foi paga sobre
+        # ele inteiro), nunca do tamanho que foi FECHADO — os dois só
+        # coincidem quando o fechamento não foi parcial. Usar `size` mutado
+        # ali (erro original desta mesma sessão) subestimava a fee de
+        # entrada exatamente nos casos de fill parcial que o resto do
+        # arquivo já trata como reais (bugs #17/#19/#25).
+        entry_size = size
         stop_id = protection.get("stop_id")
         tp_id = protection.get("tp_id")
         # side (28/07/2026): default "long" cobre proteções persistidas
@@ -491,6 +502,12 @@ class Engine:
         exit_source = "unknown"
         reason = "external_close_unconfirmed"
         filled_id = None
+        # Fee real de SAÍDA (30/08/2026, Fase 0.1 — ver research/PLANO-2026-08-30-
+        # melhorias-edge.md): só populado quando o fill de fechamento é
+        # confirmado por alguma via (tpsl_order_fill ou close_trade_fill).
+        # Continua None em stop_price_target_approx — não há trade real pra
+        # somar taxa nenhuma; inventar um número aqui seria pior que omitir.
+        exit_fee_usdt = None
 
         # Na Bitget existe UMA ordem de proteção (a `tpsl`, com as duas pernas
         # no mesmo id), então `stop_id` guarda o tpsl_id e não há "qual das duas
@@ -521,6 +538,20 @@ class Engine:
                     if size is None or filled_qty < size:
                         size = filled_qty
                     filled_id = tpsl_id
+                    # A resposta de fetch_order pra uma tpsl raramente carrega
+                    # o campo `fee` (mesmo motivo pelo qual fetch_last_close_fill
+                    # existe pra preço/tamanho — ver docstring do client).
+                    # Busca best-effort SÓ pela taxa; preço/tamanho já vieram
+                    # confirmados por esta via, então uma falha aqui nunca
+                    # bloqueia o trade_closed, só deixa fee_exit_usdt em None.
+                    try:
+                        fee_fill = self.client.fetch_last_close_fill(
+                            symbol, protection.get("opened_ts"), side,
+                            expected_size=filled_qty)
+                        if fee_fill:
+                            exit_fee_usdt = fee_fill.get("fee_usdt")
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("Sem taxa real de fechamento p/ %s: %s", symbol, exc)
 
         if exit_price is None:
             # A tpsl não confirmou fill. Na Bitget isso é ESPERADO em boa parte
@@ -541,6 +572,7 @@ class Engine:
                 filled_qty = float(fill.get("filled") or 0)
                 if filled_qty and (size is None or filled_qty < size):
                     size = filled_qty
+                exit_fee_usdt = fill.get("fee_usdt")
 
         if exit_price is None:
             # Última linha: o alvo do stop, nunca o ticker atual (mesma
@@ -577,9 +609,73 @@ class Engine:
             pnl_usdt = ((exit_price - entry_price) * size if side == "long"
                         else (entry_price - exit_price) * size)
 
+        # ---- Fase 0.1 (30/08/2026, research/PLANO-2026-08-30-melhorias-edge.md):
+        # fee real e PnL líquido ----
+        # A perna de ENTRADA é sempre ordem a mercado com taxa taker fixa —
+        # nada a reconsultar, é determinística (ao contrário da SAÍDA, que é
+        # exatamente o motivo de fetch_last_close_fill existir). fee_usdt só
+        # soma as duas pernas quando a de saída foi CONFIRMADA
+        # (exit_fee_usdt); sem confirmação, fica None — nunca mistura um
+        # valor real com metade estimada sem rotular, e nunca inventa o que
+        # falta.
+        det_cfg = self._decision_cfg.get("deterministic") or {}
+        try:
+            fee_rate = float(det_cfg.get("taker_fee_pct", 0.06)) / 100.0
+        except (TypeError, ValueError):
+            fee_rate = 0.0006
+        fee_entry_usdt = (entry_price * entry_size * fee_rate
+                           if entry_price and entry_size is not None else None)
+        fee_usdt = None
+        if fee_entry_usdt is not None and exit_fee_usdt is not None:
+            fee_usdt = fee_entry_usdt + exit_fee_usdt
+        pnl_usdt_net = (pnl_usdt - fee_usdt
+                         if pnl_usdt is not None and fee_usdt is not None else None)
+
+        # ---- Fase 0.2: MFE amostrado por ciclo e slippage do fill ----
+        # mfe_r: derivado do peak_price já rastreado pelo trailing — o MELHOR
+        # preço visto desde a entrada, amostrado por CICLO (~60s), nunca por
+        # tick real (rotulado aqui de propósito para não ser lido como
+        # medição contínua — mesma ressalva já documentada em 19/08/2026).
+        # Só existe pra posição com trailing: sem trail_distance não há
+        # unidade de R pra normalizar.
+        mfe_r = None
+        trail_distance = protection.get("trail_distance")
+        peak_price = protection.get("peak_price")
+        if trail_distance and peak_price is not None and entry_price:
+            try:
+                trail_distance_f = float(trail_distance)
+                peak_price_f = float(peak_price)
+                if trail_distance_f > 0:
+                    mfe_r = ((peak_price_f - entry_price) / trail_distance_f if side == "long"
+                             else (entry_price - peak_price_f) / trail_distance_f)
+            except (TypeError, ValueError):
+                mfe_r = None
+
+        # fill_slippage_pct: só quando o fill foi CONFIRMADO — nunca em
+        # stop_price_target_approx, onde exit_price JÁ É o alvo por
+        # construção ("slippage zero" ali seria número espúrio, não medição).
+        # Sinal normalizado pela direção que FAVORECE a posição: positivo é
+        # fill melhor que o alvo teórico, negativo é pior — vale igual pra
+        # TP/stop e long/short (mesma convenção de sinal de
+        # breakeven_margin_pct).
+        fill_slippage_pct = None
+        if exit_source != "stop_price_target_approx":
+            slip_target = tp_target if reason == "take_profit" else stop_target
+            if slip_target:
+                try:
+                    slip_target_f = float(slip_target)
+                    favor = 1.0 if side == "long" else -1.0
+                    fill_slippage_pct = (favor * (exit_price - slip_target_f)
+                                          / slip_target_f * 100.0)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    fill_slippage_pct = None
+
         audit("trade_closed", symbol=symbol, side=side, entry_price=entry_price or None,
               exit_price=exit_price, size=size, pnl_usdt=pnl_usdt, reason=reason,
-              exit_price_source=exit_source)
+              exit_price_source=exit_source,
+              fee_entry_usdt=fee_entry_usdt, fee_exit_usdt=exit_fee_usdt,
+              fee_usdt=fee_usdt, pnl_usdt_net=pnl_usdt_net,
+              mfe_r=mfe_r, fill_slippage_pct=fill_slippage_pct)
         log.info("Posição perp %s fechada (%s, exit~%.2f)", symbol, reason, exit_price)
         # Cooldown por símbolo: mesma regra do caminho spot — só stop_loss
         # CONFIRMADO incrementa a sequência; qualquer outro motivo (incl.

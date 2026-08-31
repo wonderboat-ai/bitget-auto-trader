@@ -587,6 +587,13 @@ class BitgetClient:
         vez de adivinhar — o chamador cai no alvo do stop, que é honesto sobre
         ser aproximado.
 
+        `fee_usdt` no retorno (30/08/2026, Fase 0.1 do plano de melhorias de
+        edge): soma da taxa REAL cobrada nas trades somadas para fechar esta
+        posição (`t["fee"]["cost"]`, sempre em USDT nos pares USDT-M desta
+        conta — perpétuo liquidado em USDT, sem necessidade de conversão).
+        `None` só se NENHUMA trade somada trouxe o campo `fee` (nunca troca
+        ausência por zero, que pareceria "taxa zero" confirmada).
+
         `expected_size` (30/08/2026): o tamanho protegido da posição sendo
         reconciliada. Achado ao vivo com reentrada rápida no mesmo símbolo
         (BTC/SOL reabrindo em segundos após fechar, sessão de 30/08): pegar o
@@ -629,13 +636,39 @@ class BitgetClient:
         if expected_size and expected_size > 0:
             total_qty = 0.0
             weighted_sum = 0.0
+            fee_usdt = 0.0
+            fee_seen = False
+            remaining = expected_size
             for t in fechamentos:
                 qty = float(t.get("amount") or 0)
                 if qty <= 0:
                     continue
-                total_qty += qty
-                weighted_sum += qty * float(t["price"])
-                if total_qty >= expected_size * 0.999:
+                # PRORATEIA o fragmento que CRUZA o limiar (30/08/2026, achado
+                # da revisão adversarial da Fase 0). Antes, o fragmento que
+                # fazia total_qty passar de expected_size era somado INTEIRO —
+                # se ele pertencesse só EM PARTE a esta posição (o resto já é
+                # de uma reentrada seguinte, o mesmo cenário de "BTC/SOL
+                # reabrindo em segundos" que motivou esta função), preço médio
+                # E fee_usdt saíam contaminados com dado de um trade alheio,
+                # mesmo com `size` correto no chamador (que usa filled_qty
+                # separadamente). Tomar só a fração NECESSÁRIA do último
+                # fragmento (proporcional na fee também) elimina a
+                # contaminação sem mudar nenhum caso onde os fragmentos já
+                # somavam exatamente expected_size (a fração fica 1.0 nesses
+                # casos — ver seção 34 de test_smoke.py).
+                take = min(qty, remaining)
+                if take <= 0:
+                    break
+                fraction = take / qty
+                total_qty += take
+                weighted_sum += take * float(t["price"])
+                fee = t.get("fee") or {}
+                fee_cost = fee.get("cost")
+                if fee_cost is not None:
+                    fee_seen = True
+                    fee_usdt += float(fee_cost) * fraction
+                remaining -= take
+                if remaining <= 1e-9:
                     break
             if total_qty <= 0:
                 return None
@@ -643,15 +676,19 @@ class BitgetClient:
                 "average": weighted_sum / total_qty,
                 "filled": total_qty,
                 "status": "closed",
+                "fee_usdt": fee_usdt if fee_seen else None,
             }
 
         # Sem tamanho esperado pra guiar a soma: o PRIMEIRO fechamento da
         # janela (nunca o último — pode ser de uma reentrada seguinte).
         t = fechamentos[0]
+        fee = t.get("fee") or {}
+        fee_cost = fee.get("cost")
         return {
             "average": float(t["price"]),
             "filled": float(t.get("amount") or 0),
             "status": "closed",
+            "fee_usdt": float(fee_cost) if fee_cost is not None else None,
         }
 
     def cancel_order(self, order_id: str, symbol: str, *, is_strategy: bool) -> Any:

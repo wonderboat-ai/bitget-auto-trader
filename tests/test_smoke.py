@@ -1625,6 +1625,13 @@ class FakePerpClose:
 
     def fetch_last_close_fill(self, symbol, since_ms, side, expected_size=None):
         self.calls.append(("fetch_last_close_fill", symbol, since_ms, side, expected_size))
+        # CLOSE_FILL como Exception (30/08/2026, achado da revisão adversarial
+        # da Fase 0): antes disto, nada na suíte conseguia exercitar uma
+        # falha REAL desta chamada dentro do try/except da busca suplementar
+        # de fee em _handle_perp_position_closed — só o caminho "não achou
+        # nada" (CLOSE_FILL=None) tinha teste. Mesmo padrão de TPSL_RESPONSE.
+        if isinstance(type(self).CLOSE_FILL, Exception):
+            raise type(self).CLOSE_FILL
         return type(self).CLOSE_FILL
 
     def fetch_position_tpsl(self, symbol):
@@ -2719,7 +2726,7 @@ bc34a = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
 bc34a.exchange = FakeCcxtTradesReentrada()
 fill34a = bc34a.fetch_last_close_fill("BTC/USDT:USDT", 500, "long", expected_size=2.0)
 ok("fetch_last_close_fill: reentrada rapida -> pega o fechamento MAIS ANTIGO (desta posicao), nao o mais recente",
-   fill34a == {"average": 101.0, "filled": 2.0, "status": "closed"}, str(fill34a))
+   fill34a == {"average": 101.0, "filled": 2.0, "status": "closed", "fee_usdt": None}, str(fill34a))
 
 # 34b. Fechamento FRAGMENTADO em 2 fills (soma bate com expected_size) +
 # reentrada que ja fechou depois -> soma so' os 2 primeiros, media ponderada
@@ -2748,7 +2755,7 @@ bc34c = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
 bc34c.exchange = FakeCcxtTradesReentrada()
 fill34c = bc34c.fetch_last_close_fill("ETH/USDT:USDT", 500, "long")
 ok("fetch_last_close_fill: sem expected_size, cai pro PRIMEIRO fechamento (nao mais o ultimo)",
-   fill34c == {"average": 100.0, "filled": 1.0, "status": "closed"}, str(fill34c))
+   fill34c == {"average": 100.0, "filled": 1.0, "status": "closed", "fee_usdt": None}, str(fill34c))
 
 # 34d. Trades fora de ordem cronologica na resposta da exchange (nao
 # garantido pelo ccxt) -> ordena por timestamp antes de decidir.
@@ -2760,7 +2767,7 @@ bc34d = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
 bc34d.exchange = FakeCcxtTradesReentrada()
 fill34d = bc34d.fetch_last_close_fill("BNB/USDT:USDT", 500, "long", expected_size=2.0)
 ok("fetch_last_close_fill: reordena por timestamp antes de somar (ccxt nao garante ordem)",
-   fill34d == {"average": 101.0, "filled": 2.0, "status": "closed"}, str(fill34d))
+   fill34d == {"average": 101.0, "filled": 2.0, "status": "closed", "fee_usdt": None}, str(fill34d))
 
 # 34e. SHORT: close_side vira 'buy'; mesma logica de somar do mais antigo.
 FakeCcxtTradesReentrada.TRADES = [
@@ -2771,7 +2778,423 @@ bc34e = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
 bc34e.exchange = FakeCcxtTradesReentrada()
 fill34e = bc34e.fetch_last_close_fill("XRP/USDT:USDT", 500, "short", expected_size=3.0)
 ok("fetch_last_close_fill: short usa close_side='buy' e a mesma logica de reentrada",
-   fill34e == {"average": 50.0, "filled": 3.0, "status": "closed"}, str(fill34e))
+   fill34e == {"average": 50.0, "filled": 3.0, "status": "closed", "fee_usdt": None}, str(fill34e))
+
+# 34f-34h (30/08/2026, Fase 0.1 do plano de melhorias de edge): fee_usdt real
+# extraida das MESMAS trades que ja confirmam preco/tamanho -- nunca uma
+# chamada de rede extra, nunca inventa valor quando o campo "fee" simplesmente
+# nao veio na resposta da exchange (fee_usdt fica None, nao 0.0 -- 0.0 seria
+# "taxa zero confirmada", que e' uma alegacao mais forte que "nao sei").
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 101.0, "amount": 2.0, "timestamp": 1000,
+     "fee": {"cost": 0.1212, "currency": "USDT"}},
+]
+bc34f = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34f.exchange = FakeCcxtTradesReentrada()
+fill34f = bc34f.fetch_last_close_fill("BTC/USDT:USDT", 500, "long", expected_size=2.0)
+ok("fetch_last_close_fill: fee_usdt real extraida de uma trade unica com campo fee presente",
+   fill34f is not None and abs(fill34f["fee_usdt"] - 0.1212) < 1e-9, str(fill34f))
+
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 105.0, "amount": 0.6, "timestamp": 1000,
+     "fee": {"cost": 0.0378, "currency": "USDT"}},
+    {"side": "sell", "price": 105.2, "amount": 0.4, "timestamp": 1001,
+     "fee": {"cost": 0.0252, "currency": "USDT"}},
+    {"side": "sell", "price": 106.0, "amount": 0.6, "timestamp": 2000,
+     "fee": {"cost": 999.0, "currency": "USDT"}},  # outra posicao -- NUNCA somada
+]
+bc34g = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34g.exchange = FakeCcxtTradesReentrada()
+fill34g = bc34g.fetch_last_close_fill("SOL/USDT:USDT", 500, "long", expected_size=1.0)
+ok("fetch_last_close_fill: fee_usdt soma so' os fragmentos DESTA posicao, ignora o fill de outra",
+   fill34g is not None and abs(fill34g["fee_usdt"] - (0.0378 + 0.0252)) < 1e-9, str(fill34g))
+
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 100.0, "amount": 1.0, "timestamp": 1000},  # sem campo "fee" nenhum
+]
+bc34h = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34h.exchange = FakeCcxtTradesReentrada()
+fill34h = bc34h.fetch_last_close_fill("ETH/USDT:USDT", 500, "long", expected_size=1.0)
+ok("fetch_last_close_fill: campo 'fee' ausente na trade -> fee_usdt=None (nunca 0.0 fabricado)",
+   fill34h is not None and fill34h["fee_usdt"] is None, str(fill34h))
+
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 100.0, "amount": 1.0, "timestamp": 1000,
+     "fee": {"cost": 0.06, "currency": "USDT"}},
+]
+bc34i = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34i.exchange = FakeCcxtTradesReentrada()
+fill34i = bc34i.fetch_last_close_fill("ETH/USDT:USDT", 500, "long")  # sem expected_size
+ok("fetch_last_close_fill: caminho sem expected_size TAMBEM extrai fee_usdt (nao so' o caminho com soma)",
+   fill34i is not None and abs(fill34i["fee_usdt"] - 0.06) < 1e-9, str(fill34i))
+
+# 34j. PRORATEIO do fragmento que CRUZA o limiar de expected_size (achado da
+# revisao adversarial de 30/08/2026, CRITICO): o fragmento que faz total_qty
+# passar de expected_size pode pertencer SO' EM PARTE a esta posicao -- o
+# resto ja e' de uma reentrada seguinte no mesmo simbolo (exatamente o
+# cenario que esta funcao existe pra tratar, "BTC/SOL reabrindo em segundos"
+# no docstring). Antes deste fix, o fragmento inteiro era somado (qty, preco
+# ponderado E fee), contaminando exit_price/fee_usdt com dado de um trade
+# alheio mesmo com o `size` do chamador ficando correto por outra via. Este
+# teste teria pego o bug: sem prorateio, average sairia 49642,857... e
+# fee_usdt 41.7 (a soma INTEIRA dos dois fragmentos) em vez dos valores
+# corretos abaixo.
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 50000.0, "amount": 0.9, "timestamp": 1000,
+     "fee": {"cost": 27.0, "currency": "USDT"}},  # fechamento DESTA posicao
+    {"side": "sell", "price": 49000.0, "amount": 0.5, "timestamp": 2000,
+     "fee": {"cost": 14.7, "currency": "USDT"}},  # so' 0.1 desta trade e' desta posicao; 0.4 e' da PROXIMA
+]
+bc34j = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34j.exchange = FakeCcxtTradesReentrada()
+fill34j = bc34j.fetch_last_close_fill("BTC/USDT:USDT", 500, "long", expected_size=1.0)
+_media34j = (0.9 * 50000.0 + 0.1 * 49000.0) / 1.0  # so' a FRACAO do 2o fragmento que fecha esta posicao
+_fee34j = 27.0 + (0.1 / 0.5) * 14.7  # fee do 2o fragmento prorateada na MESMA fracao (0.2)
+ok("fetch_last_close_fill: fragmento que CRUZA o limiar e' PRORATEADO (preco e fee), "
+   "nao somado inteiro -- nao contamina com dado da proxima reentrada",
+   fill34j is not None and abs(fill34j["filled"] - 1.0) < 1e-9
+   and abs(fill34j["average"] - _media34j) < 1e-9
+   and abs(fill34j["fee_usdt"] - _fee34j) < 1e-9,
+   str(fill34j))
+
+
+# ---------- 35. trade_closed (perp): fee real + PnL liquido + MFE amostrado +
+# slippage do fill (30/08/2026, Fase 0.1/0.2 de
+# research/PLANO-2026-08-30-melhorias-edge.md). A entrada e' sempre ordem a
+# mercado com taxa taker FIXA (nada a reconsultar); a saida e' onde a
+# aproximacao genuina vive, entao fee_exit_usdt/fee_usdt/pnl_usdt_net so'
+# populam quando o fill de saida foi CONFIRMADO por alguma via. Cobrindo
+# nomeadamente cada um dos 3 exit_source possiveis (mesma exigencia da
+# critica adversarial do plano, no espirito do bug #51: campo novo tem que
+# sobreviver a TODOS os caminhos que produzem trade_closed, nao so' um
+# cenario representativo). ----------
+_FEE_RATE_35 = 0.06 / 100.0  # bate com taker_fee_pct: 0.06 em config/risk_config.yaml
+# Explicito, nao implicito (achado ao RODAR a suite, nao pela revisao
+# estatica): a secao 34 termina com engine_mod.BitgetClient apontando pra
+# FakeEthQuebrado (linha ~2669, defensivo pra secao 34 nunca tocar rede de
+# verdade -- ela nem usa Engine() completo). Sem repor FakePerpClose aqui,
+# todo Engine(dry_run=False) desta secao instanciava com o fake ERRADO e
+# _check_perp_exits quebrava tentando chamar metodos que FakeEthQuebrado nao
+# tem -- nunca depender de estado deixado por uma secao anterior.
+engine_mod.BitgetClient = FakePerpClose
+
+# 35a. tpsl_order_fill com FILL PARCIAL de verdade (protection size=2.0,
+# tpsl so' confirma filled=1.5 -- cenario ja tratado como real em outros
+# pontos do arquivo, bugs #17/#19/#25) + a BUSCA SUPLEMENTAR por fee_usdt
+# via fetch_last_close_fill TAMBEM acha dado real. Fixture deliberadamente
+# com filled != size (achado da revisao adversarial de 30/08: com os dois
+# iguais, o teste antigo nao conseguia distinguir "usa filled_qty" de "usa o
+# size original" -- as duas implementacoes dariam a MESMA chamada). Prova
+# duas coisas ao mesmo tempo: (1) fee_entry_usdt usa o tamanho de ENTRADA
+# (2.0, a fee paga na abertura), NUNCA o tamanho reduzido do fechamento
+# parcial (1.5) -- eram a mesma variavel `size` ate a revisao achar isso;
+# (2) a busca suplementar usa expected_size=filled_qty (1.5), nao o size
+# original (2.0) nem o size ja mutado.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("BTC/USDT:USDT", entry_price=100.0, take_profit=110.0,
+                                stop_price=95.0, size=2.0, stop_id="tpsl-35a", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35a": {"id": "tpsl-35a", "status": "closed", "filled": 1.5,
+                 "average": 94.8, "price": 94.8},
+}
+FakePerpClose.CLOSE_FILL = {"average": 94.8, "filled": 1.5, "status": "closed", "fee_usdt": 0.0569}
+eng35a = engine_mod.Engine(dry_run=False)
+eng35a.market_type = "perp"
+eng35a._open_symbols = set()
+eng35a._check_perp_exits()
+ev35a = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35a = [e for e in ev35a if e["event"] == "trade_closed" and e["symbol"] == "BTC/USDT:USDT"][0]
+_fee_entry35a = 100.0 * 2.0 * _FEE_RATE_35  # tamanho de ENTRADA (2.0), nao o fechado (1.5)
+_fee_total35a = _fee_entry35a + 0.0569
+_pnl_bruto35a = (94.8 - 100.0) * 1.5  # pnl usa o tamanho REALMENTE fechado
+ok("perp trade_closed: fee_entry_usdt usa o tamanho de ENTRADA, nao o tamanho "
+   "reduzido de um fechamento PARCIAL (fee_exit real via busca suplementar soma certo)",
+   abs(tc35a["fee_entry_usdt"] - _fee_entry35a) < 1e-9
+   and abs(tc35a["fee_exit_usdt"] - 0.0569) < 1e-9
+   and abs(tc35a["fee_usdt"] - _fee_total35a) < 1e-9
+   and abs(tc35a["pnl_usdt_net"] - (_pnl_bruto35a - _fee_total35a)) < 1e-9,
+   str(tc35a))
+ok("perp trade_closed: busca suplementar de fee usa expected_size=filled_qty (1.5, o "
+   "REALMENTE fechado) -- nao o size original rastreado (2.0) nem um valor stale",
+   ("fetch_last_close_fill", "BTC/USDT:USDT", 1_700_000_000_000, "long", 1.5) in eng35a.client.calls,
+   str(eng35a.client.calls))
+
+# 35b. tpsl_order_fill confirma preco/tamanho, mas a busca suplementar de fee
+# NAO acha nada (CLOSE_FILL=None, o default) -> fee_exit_usdt/fee_usdt/
+# pnl_usdt_net ficam None, mas fee_entry_usdt continua populado (e'
+# deterministico, nao depende de nenhuma confirmacao de saida).
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("ETH/USDT:USDT", entry_price=1900.0, take_profit=1930.0,
+                                stop_price=1880.0, size=0.5, stop_id="tpsl-35b", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35b": {"id": "tpsl-35b", "status": "closed", "filled": 0.5,
+                 "average": 1879.0, "price": 1879.0},
+}
+FakePerpClose.CLOSE_FILL = None  # sem 2a fonte -> fee de saida fica desconhecida
+eng35b = engine_mod.Engine(dry_run=False)
+eng35b.market_type = "perp"
+eng35b._open_symbols = set()
+eng35b._check_perp_exits()
+ev35b = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35b = [e for e in ev35b if e["event"] == "trade_closed" and e["symbol"] == "ETH/USDT:USDT"][0]
+_fee_entry35b = 1900.0 * 0.5 * _FEE_RATE_35
+ok("perp trade_closed: busca suplementar de fee falha -> fee_exit_usdt/fee_usdt/"
+   "pnl_usdt_net ficam None, MAS fee_entry_usdt continua estimado (deterministico)",
+   tc35b["fee_exit_usdt"] is None and tc35b["fee_usdt"] is None
+   and tc35b["pnl_usdt_net"] is None
+   and abs(tc35b["fee_entry_usdt"] - _fee_entry35b) < 1e-9, str(tc35b))
+
+# 35b2. busca suplementar de fee lanca uma EXCECAO DE VERDADE (timeout de
+# rede simulado) -- nao so' "nao achou nada" como em 35b. O try/except em
+# torno dela (engine.py:536-543) tem que engolir a excecao SEM deixar vazar
+# pro resto da funcao: trade_closed continua sendo auditado com os outros
+# campos corretos, e o cooldown por simbolo continua sendo alimentado. Sem
+# este teste (achado da revisao adversarial de 30/08), uma regressao futura
+# que removesse/estreitasse esse try/except passaria pela suite inteira sem
+# ser pega -- e o efeito real seria pior que so' "sem fee": o `finally` do
+# _check_perp_exits (mais abaixo no arquivo) limpa protection_state mesmo se
+# a excecao vazasse, apagando a identidade do trade permanentemente.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("BNB/USDT:USDT", entry_price=300.0, take_profit=330.0,
+                                stop_price=270.0, size=1.0, stop_id="tpsl-35b2", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35b2": {"id": "tpsl-35b2", "status": "closed", "filled": 1.0,
+                  "average": 269.0, "price": 269.0},
+}
+FakePerpClose.CLOSE_FILL = RuntimeError("timeout simulado na busca suplementar de fee")
+eng35b2 = engine_mod.Engine(dry_run=False)
+eng35b2.market_type = "perp"
+eng35b2._open_symbols = set()
+eng35b2._check_perp_exits()
+ev35b2 = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35b2 = [e for e in ev35b2 if e["event"] == "trade_closed" and e["symbol"] == "BNB/USDT:USDT"]
+_fee_entry35b2 = 300.0 * 1.0 * _FEE_RATE_35
+ok("perp trade_closed: busca suplementar de fee lanca EXCECAO real -> engolida, "
+   "trade_closed sai do mesmo jeito com fee_exit_usdt/fee_usdt/pnl_usdt_net None",
+   len(tc35b2) == 1 and tc35b2[0]["reason"] == "stop_loss"
+   and tc35b2[0]["fee_exit_usdt"] is None and tc35b2[0]["fee_usdt"] is None
+   and tc35b2[0]["pnl_usdt_net"] is None
+   and abs(tc35b2[0]["fee_entry_usdt"] - _fee_entry35b2) < 1e-9, str(tc35b2))
+cd35b2 = [e for e in ev35b2 if e["event"] == "cooldown_triggered" and e["symbol"] == "BNB/USDT:USDT"]
+ok("perp trade_closed: cooldown continua sendo alimentado mesmo com a excecao na busca de fee",
+   len(cd35b2) == 1, str(cd35b2))
+ok("perp trade_closed: protecao LIMPA normalmente apos a excecao na busca de fee "
+   "(nao trava em estado inconsistente)",
+   "BNB/USDT:USDT" not in protection_state.load())
+
+# 35c. exit_source=close_trade_fill (tpsl ja cancelada pela exchange) com
+# fee_usdt presente na resposta -> mesma composicao de 35a, por uma via
+# diferente (sem busca suplementar -- o fee ja vem no MESMO fill).
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("ADA/USDT:USDT", entry_price=0.50, take_profit=0.55,
+                                stop_price=0.45, size=100.0, stop_id="tpsl-35c", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35c": {"id": "tpsl-35c", "status": "canceled", "filled": 0.0,
+                 "average": None, "price": None},
+}
+FakePerpClose.CLOSE_FILL = {"average": 0.549, "filled": 100.0, "status": "closed", "fee_usdt": 0.033}
+eng35c = engine_mod.Engine(dry_run=False)
+eng35c.market_type = "perp"
+eng35c._open_symbols = set()
+eng35c._check_perp_exits()
+ev35c = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35c = [e for e in ev35c if e["event"] == "trade_closed" and e["symbol"] == "ADA/USDT:USDT"][0]
+_fee_entry35c = 0.50 * 100.0 * _FEE_RATE_35
+ok("perp trade_closed: close_trade_fill com fee_usdt no proprio fill -> fee_exit_usdt "
+   "vem direto dali, sem chamada suplementar",
+   abs(tc35c["fee_exit_usdt"] - 0.033) < 1e-9
+   and abs(tc35c["fee_usdt"] - (_fee_entry35c + 0.033)) < 1e-9, str(tc35c))
+
+# 35d. exit_source=close_trade_fill mas o fill NAO trouxe fee_usdt (campo
+# "fee" ausente na trade real) -> fee_exit_usdt/fee_usdt/pnl_usdt_net None.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("BNB/USDT:USDT", entry_price=300.0, take_profit=330.0,
+                                stop_price=270.0, size=1.0, stop_id="tpsl-35d", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35d": {"id": "tpsl-35d", "status": "canceled", "filled": 0.0,
+                 "average": None, "price": None},
+}
+FakePerpClose.CLOSE_FILL = {"average": 329.0, "filled": 1.0, "status": "closed", "fee_usdt": None}
+eng35d = engine_mod.Engine(dry_run=False)
+eng35d.market_type = "perp"
+eng35d._open_symbols = set()
+eng35d._check_perp_exits()
+ev35d = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35d = [e for e in ev35d if e["event"] == "trade_closed" and e["symbol"] == "BNB/USDT:USDT"][0]
+ok("perp trade_closed: close_trade_fill sem fee_usdt no fill -> fee_exit_usdt/fee_usdt/"
+   "pnl_usdt_net ficam None (nunca fabrica a metade que falta)",
+   tc35d["fee_exit_usdt"] is None and tc35d["fee_usdt"] is None
+   and tc35d["pnl_usdt_net"] is None, str(tc35d))
+
+# 35e. exit_source=stop_price_target_approx (nem tpsl nem trades confirmam) ->
+# fee_exit_usdt/fee_usdt/pnl_usdt_net/mfe_r/fill_slippage_pct TODOS None;
+# fee_entry_usdt continua populado (nao depende de confirmacao de saida).
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("SOL/USDT:USDT", entry_price=150.0, take_profit=160.0,
+                                stop_price=140.0, size=2.0, stop_id="tpsl-35e", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35e": {"id": "tpsl-35e", "status": "open", "filled": 0.0,
+                 "average": None, "price": None},
+}
+FakePerpClose.CLOSE_FILL = None
+eng35e = engine_mod.Engine(dry_run=False)
+eng35e.market_type = "perp"
+eng35e._open_symbols = set()
+eng35e._check_perp_exits()
+ev35e = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35e = [e for e in ev35e if e["event"] == "trade_closed" and e["symbol"] == "SOL/USDT:USDT"][0]
+_fee_entry35e = 150.0 * 2.0 * _FEE_RATE_35
+ok("perp trade_closed: stop_price_target_approx -> fee_exit/fee_usdt/pnl_usdt_net/mfe_r/"
+   "fill_slippage_pct todos None, mas fee_entry_usdt segue estimado",
+   tc35e["fee_exit_usdt"] is None and tc35e["fee_usdt"] is None
+   and tc35e["pnl_usdt_net"] is None and tc35e["mfe_r"] is None
+   and tc35e["fill_slippage_pct"] is None
+   and abs(tc35e["fee_entry_usdt"] - _fee_entry35e) < 1e-9, str(tc35e))
+
+# 35f. mfe_r (LONG, trailing ativo): peak_price avancou alem da entrada ->
+# mfe_r = (peak - entry) / trail_distance.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("BTC/USDT:USDT", entry_price=100.0, take_profit=110.0,
+                                stop_price=97.0, size=1.0, stop_id="tpsl-35f", tp_id=None,
+                                trailing=True, trail_distance=3.0, peak_price=104.5,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35f": {"id": "tpsl-35f", "status": "closed", "filled": 1.0,
+                 "average": 101.5, "price": 101.5},
+}
+eng35f = engine_mod.Engine(dry_run=False)
+eng35f.market_type = "perp"
+eng35f._open_symbols = set()
+eng35f._check_perp_exits()
+ev35f = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35f = [e for e in ev35f if e["event"] == "trade_closed" and e["symbol"] == "BTC/USDT:USDT"][0]
+ok("perp trade_closed: mfe_r LONG = (peak_price - entry_price) / trail_distance",
+   abs(tc35f["mfe_r"] - (104.5 - 100.0) / 3.0) < 1e-9, str(tc35f))
+
+# 35g. mfe_r (SHORT, trailing ativo): peak_price e' o FUNDO (menor preco) ->
+# mfe_r = (entry - peak) / trail_distance.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("ETH/USDT:USDT", entry_price=2000.0, take_profit=1950.0,
+                                stop_price=2030.0, size=1.0, stop_id="tpsl-35g", tp_id=None,
+                                side="short", trailing=True, trail_distance=30.0, peak_price=1949.0,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35g": {"id": "tpsl-35g", "status": "closed", "filled": 1.0,
+                 "average": 1979.0, "price": 1979.0},
+}
+eng35g = engine_mod.Engine(dry_run=False)
+eng35g.market_type = "perp"
+eng35g._open_symbols = set()
+eng35g._check_perp_exits()
+ev35g = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35g = [e for e in ev35g if e["event"] == "trade_closed" and e["symbol"] == "ETH/USDT:USDT"][0]
+ok("perp trade_closed: mfe_r SHORT = (entry_price - peak_price) / trail_distance",
+   abs(tc35g["mfe_r"] - (2000.0 - 1949.0) / 30.0) < 1e-9, str(tc35g))
+
+# 35h. mfe_r ausente quando a posicao NUNCA teve trailing (trail_distance
+# None) -- nao ha unidade de R pra normalizar, nunca inventa uma.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("XRP/USDT:USDT", entry_price=0.60, take_profit=0.66,
+                                stop_price=0.57, size=100.0, stop_id="tpsl-35h", tp_id=None,
+                                opened_ts=1_700_000_000_000)  # trailing=False (default)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35h": {"id": "tpsl-35h", "status": "closed", "filled": 100.0,
+                 "average": 0.565, "price": 0.565},
+}
+eng35h = engine_mod.Engine(dry_run=False)
+eng35h.market_type = "perp"
+eng35h._open_symbols = set()
+eng35h._check_perp_exits()
+ev35h = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35h = [e for e in ev35h if e["event"] == "trade_closed" and e["symbol"] == "XRP/USDT:USDT"][0]
+ok("perp trade_closed: sem trailing (trail_distance None) -> mfe_r fica None",
+   tc35h["mfe_r"] is None, str(tc35h))
+
+# 35i. fill_slippage_pct, TP hit LONG: fill MELHOR que o alvo (preco maior) ->
+# sinal POSITIVO (favoravel). Convencao: positivo = melhor que o alvo teorico.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("BTC/USDT:USDT", entry_price=100.0, take_profit=110.0,
+                                stop_price=95.0, size=1.0, stop_id="tpsl-35i", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35i": {"id": "tpsl-35i", "status": "closed", "filled": 1.0,
+                 "average": 110.5, "price": 110.5},  # fechou ACIMA do alvo -> melhor pro long
+}
+eng35i = engine_mod.Engine(dry_run=False)
+eng35i.market_type = "perp"
+eng35i._open_symbols = set()
+eng35i._check_perp_exits()
+ev35i = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35i = [e for e in ev35i if e["event"] == "trade_closed" and e["symbol"] == "BTC/USDT:USDT"][0]
+_slip35i = (110.5 - 110.0) / 110.0 * 100.0
+ok("perp trade_closed: fill_slippage_pct TP long, fill acima do alvo -> POSITIVO (favoravel)",
+   tc35i["reason"] == "take_profit" and tc35i["fill_slippage_pct"] > 0
+   and abs(tc35i["fill_slippage_pct"] - _slip35i) < 1e-9, str(tc35i))
+
+# 35j. fill_slippage_pct, stop hit LONG: fill PIOR que o alvo (preco menor,
+# a ordem a mercado escorregou pra baixo) -> sinal NEGATIVO (desfavoravel).
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("ETH/USDT:USDT", entry_price=1900.0, take_profit=1930.0,
+                                stop_price=1880.0, size=0.5, stop_id="tpsl-35j", tp_id=None,
+                                opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35j": {"id": "tpsl-35j", "status": "closed", "filled": 0.5,
+                 "average": 1878.5, "price": 1878.5},  # fechou ABAIXO do alvo -> pior pro long
+}
+eng35j = engine_mod.Engine(dry_run=False)
+eng35j.market_type = "perp"
+eng35j._open_symbols = set()
+eng35j._check_perp_exits()
+ev35j = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35j = [e for e in ev35j if e["event"] == "trade_closed" and e["symbol"] == "ETH/USDT:USDT"][0]
+_slip35j = (1878.5 - 1880.0) / 1880.0 * 100.0
+ok("perp trade_closed: fill_slippage_pct stop long, fill abaixo do alvo -> NEGATIVO (desfavoravel)",
+   tc35j["reason"] == "stop_loss" and tc35j["fill_slippage_pct"] < 0
+   and abs(tc35j["fill_slippage_pct"] - _slip35j) < 1e-9, str(tc35j))
+
+# 35k. fill_slippage_pct, SHORT: convencao de sinal inverte a formula crua
+# (favor=-1) pra continuar "positivo=favoravel" -- stop de short fechando
+# ABAIXO do alvo (preco menor) e' MELHOR pro short, tem que dar positivo.
+_reset_fake_perp_close()
+AUDIT.unlink(missing_ok=True)
+protection_state.set_protection("SOL/USDT:USDT", entry_price=150.0, take_profit=140.0,
+                                stop_price=157.0, size=2.0, stop_id="tpsl-35k", tp_id=None,
+                                side="short", opened_ts=1_700_000_000_000)
+FakePerpClose.ORDER_RESPONSES = {
+    "tpsl-35k": {"id": "tpsl-35k", "status": "closed", "filled": 2.0,
+                 "average": 156.5, "price": 156.5},  # abaixo do alvo de stop (157) -> melhor pro short
+}
+eng35k = engine_mod.Engine(dry_run=False)
+eng35k.market_type = "perp"
+eng35k._open_symbols = set()
+eng35k._check_perp_exits()
+ev35k = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+tc35k = [e for e in ev35k if e["event"] == "trade_closed" and e["symbol"] == "SOL/USDT:USDT"][0]
+_slip35k = -1.0 * (156.5 - 157.0) / 157.0 * 100.0
+ok("perp trade_closed: fill_slippage_pct SHORT inverte o sinal cru -> "
+   "fill abaixo do alvo de stop e' FAVORAVEL (positivo) pro short",
+   tc35k["reason"] == "stop_loss" and tc35k["fill_slippage_pct"] > 0
+   and abs(tc35k["fill_slippage_pct"] - _slip35k) < 1e-9, str(tc35k))
+_reset_fake_perp_close()
+
+
 
 
 print()
