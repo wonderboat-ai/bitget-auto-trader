@@ -334,13 +334,17 @@ class Backtester:
         `self.fee_pct` que ESTE backtest de fato cobra em `_close_at`, não a
         `taker_fee_pct` do YAML. Misturar as duas produziria um piso que não
         fecha no zero dentro da própria simulação — o replay diria "saiu no
-        zero" com o equity mostrando outra coisa."""
+        zero" com o equity mostrando outra coisa.
+
+        `breakeven_margin_pct` (25/08/2026) segue do YAML igual ao engine —
+        paridade, ver `signal.breakeven_price` e `engine._piso_breakeven`."""
         det = ((self.cfg.get("decision") or {}).get("deterministic") or {})
         if not det.get("breakeven_after_fees"):
             return None
+        margin = float(det.get("breakeven_margin_pct", 0.0) or 0.0) / 100.0
         return breakeven_price(trade.entry_price,
                                trade.direction == Direction.LONG.value,
-                               self.fee_pct)
+                               self.fee_pct, margin)
 
     def _close_at(self, trade: Trade, price: float, ts: int, reason: str) -> float:
         gross = (price - trade.entry_price) * trade.size

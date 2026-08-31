@@ -256,6 +256,37 @@ decision:
     # em nenhum sizing. Errar para MAIS é conservador (piso mais alto, sai um
     # pouco no lucro); errar para menos é que é ruim (piso abaixo do zero real).
     taker_fee_pct: 0.06
+
+    # ---- MARGEM DE SLIPPAGE NO PISO DE BREAKEVEN (26-27/08/2026, pedido do Lucas) ----
+    # `breakeven_price()` calcula o gatilho onde o líquido fecha EXATAMENTE em
+    # zero — mas o piso dispara como ordem a MERCADO, então o fill real quase
+    # nunca cai exatamente no gatilho. Medido nos primeiros 12 trades reais
+    # deste boot (26/08, `stop_ativo` no momento do fechamento vs `exit_price`
+    # real): slippage médio -0,0112% (mediano -0,0081%, pior -0,028%), **11 de
+    # 12 trades saíram ABAIXO do gatilho** — ou seja, "zero na teoria" virava
+    # "levemente negativo na prática" quase toda vez. Amostra pequena (12
+    # trades, poucas horas, mercado calmo) — revisitar se o padrão mudar muito
+    # com mais dados.
+    #
+    # Esta margem empurra o piso mais fundo no lado lucrativo, na mesma
+    # direção do fee: long multiplica por cima, short por baixo (ver
+    # `signal.breakeven_price`, `margin_rate`). 0,05% cobre ~4,5x o slippage
+    # mediano observado e ~1,8x o pior caso observado — folga deliberada
+    # acima do medido, não o valor medido cru, porque a amostra é pequena.
+    #
+    # Efeito colateral esperado (mesma lógica do `breakeven_arm_r`): um piso
+    # mais alto/mais fundo é mais difícil de armar e um pouco mais fácil de
+    # ser tocado pelo ruído normal do candle — tende a reduzir quantos trades
+    # chegam a armar o piso, não só o resultado de quem arma. Não validado
+    # ainda contra um replay de dados reais (ver `research/` se alguém rodar
+    # isso) — ligado direto por pedido explícito do Lucas, mesmo espírito da
+    # decisão de manter `breakeven_after_fees: true` mesmo depois do A/B de
+    # 25/08 ter reprovado a regra no retorno bruto: a função-objetivo dele
+    # aqui é "não fechar no vermelho por causa só do slippage do gatilho",
+    # não maximizar retorno.
+    #
+    # Para DESLIGAR: 0.0 aqui. Nada mais precisa mudar.
+    breakeven_margin_pct: 0.05
   # Config da camada Claude (usada só quando strategy: llm).
   llm:
     # Atualizado 22/07/2026 — "claude-sonnet-4-6" estava desatualizado

@@ -26,7 +26,8 @@ class Direction(str, Enum):
 TRAIL_MIN_STEP_PCT = 0.001
 
 
-def breakeven_price(entry_price: float, is_long: bool, fee_rate: float) -> float | None:
+def breakeven_price(entry_price: float, is_long: bool, fee_rate: float,
+                    margin_rate: float = 0.0) -> float | None:
     """Preço de saída em que a operação fecha EXATAMENTE no zero, já pagas as
     DUAS taxas (a da entrada e a da saída). Acima dele (long) o trade é
     lucrativo líquido; abaixo, não.
@@ -50,6 +51,15 @@ def breakeven_price(entry_price: float, is_long: bool, fee_rate: float) -> float
     dá 0,12007% contra 0,12%), mas errar o sinal dessa correção põe o piso do
     lado errado do zero — que é exatamente o que esta função existe pra evitar.
 
+    `margin_rate` (25/08/2026, medido: slippage médio de -0,011% entre o
+    gatilho do piso e o fill real — 11 de 12 trades reais saíram abaixo do
+    ponto teórico de zero, porque o piso dispara como ordem a MERCADO e o
+    fill quase nunca cai exatamente no gatilho). Empurra o piso mais fundo no
+    lado lucrativo do zero teórico, na mesma direção do fee — long multiplica
+    por cima, short por baixo — pra que o fill esperado, mesmo com slippage
+    típico, ainda feche com líquido positivo em vez de exatamente zero.
+    0.0 (default) preserva o comportamento antigo, sem margem nenhuma.
+
     Devolve None quando não dá pra responder com honestidade (entrada ausente
     ou taxa fora de faixa) — o chamador trata isso como "sem piso", nunca como
     piso zero."""
@@ -57,9 +67,11 @@ def breakeven_price(entry_price: float, is_long: bool, fee_rate: float) -> float
         return None
     if fee_rate is None or not math.isfinite(fee_rate) or fee_rate < 0 or fee_rate >= 1:
         return None
+    if margin_rate is None or not math.isfinite(margin_rate) or margin_rate < 0:
+        margin_rate = 0.0
     if is_long:
-        return entry_price * (1.0 + fee_rate) / (1.0 - fee_rate)
-    return entry_price * (1.0 - fee_rate) / (1.0 + fee_rate)
+        return entry_price * (1.0 + fee_rate) / (1.0 - fee_rate) * (1.0 + margin_rate)
+    return entry_price * (1.0 - fee_rate) / (1.0 + fee_rate) * (1.0 - margin_rate)
 
 
 def breakeven_armado(peak: float, entry_price: float, trail_distance: float,

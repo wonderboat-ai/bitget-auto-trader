@@ -810,7 +810,15 @@ class Engine:
             exatamente na entrada ainda perde as duas pernas de fee — seria um
             "breakeven" que dá prejuízo, que é justamente o que o pedido queria
             evitar. A conta fica em `signal.breakeven_price` porque o
-            backtester usa a MESMA (paridade)."""
+            backtester usa a MESMA (paridade).
+
+        (c) `breakeven_margin_pct` (25/08/2026): o piso teórico fecha em ZERO
+            líquido, mas ele é executado como ordem a MERCADO — o fill real
+            quase sempre sai um pouco pior que o gatilho (medido: 11 de 12
+            trades reais, slippage médio -0,011%). Sem margem, "líquido zero
+            na teoria" vira "líquido levemente negativo na prática" quase
+            toda vez. A margem empurra o gatilho mais fundo no lado lucrativo
+            pra sobrar folga pro slippage típico."""
         det = self._decision_cfg.get("deterministic") or {}
         if not det.get("breakeven_after_fees"):
             return None
@@ -819,9 +827,10 @@ class Engine:
             return None
         try:
             fee = float(det.get("taker_fee_pct", 0.06)) / 100.0
+            margin = float(det.get("breakeven_margin_pct", 0.0) or 0.0) / 100.0
         except (TypeError, ValueError):
             return None
-        return breakeven_price(float(entry), side == "long", fee)
+        return breakeven_price(float(entry), side == "long", fee, margin)
 
     def _update_perp_trailing_stop(self, symbol: str, protection: dict, price: float) -> None:
         """Move o stop REAL de uma posição perp com trailing ativo

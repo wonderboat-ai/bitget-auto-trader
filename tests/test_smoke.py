@@ -2493,6 +2493,14 @@ from src.backtest.backtester import Trade as _T32  # noqa: E402
 
 _cfg32 = copy.deepcopy(cfg)
 _cfg32["decision"]["deterministic"]["breakeven_after_fees"] = True
+# margin ISOLADO a 0.0 pra este teste (achado 30/08/2026: sem isto, o teste
+# lia o breakeven_margin_pct REAL do risk_config.yaml -- 0.05 desde a sessao
+# que adicionou a margem -- e o piso calculado passava a incluir margem que
+# o valor esperado logo abaixo nao contava, quebrando a suite toda vez que
+# o YAML real tivesse margem != 0. Este teste so' quer provar a FONTE da fee
+# (self.fee_pct do backtester, nao a taker_fee_pct do YAML); a paridade da
+# margem em si e' provada separadamente pelo teste 32i2 logo abaixo.
+_cfg32["decision"]["deterministic"]["breakeven_margin_pct"] = 0.0
 _bt32 = Backtester(_cfg32, profile="swing", fee_pct=0.001)   # 0,1% por perna
 _tr32 = _T32(symbol="X", direction="long", entry_ts=0, entry_price=100.0,
              size=1.0, stop_price=95.0, take_profit=None)
@@ -2500,6 +2508,22 @@ _piso_bt = _bt32._piso_breakeven(_tr32)
 ok("paridade: backtester calcula o piso com a fee QUE ELE COBRA (0,1%), nao a do YAML",
    _piso_bt is not None and abs(_piso_bt - breakeven_price(100.0, True, 0.001)) < 1e-12,
    f"{_piso_bt}")
+
+# 32i2 (30/08/2026): paridade da MARGEM -- a docstring de
+# Backtester._piso_breakeven afirma que breakeven_margin_pct "segue do YAML
+# igual ao engine", mas nao havia teste provando isso ate' agora (o teste
+# 32i logo acima isola margin=0.0 de proposito, pra testar so' a fonte da
+# fee). Confirma que o backtester LE a margem do YAML, nao ignora/zera.
+_cfg32m = copy.deepcopy(cfg)
+_cfg32m["decision"]["deterministic"]["breakeven_after_fees"] = True
+_cfg32m["decision"]["deterministic"]["breakeven_margin_pct"] = 0.05
+_bt32m = Backtester(_cfg32m, profile="swing", fee_pct=0.001)
+_piso_bt_m = _bt32m._piso_breakeven(_tr32)
+ok("paridade: backtester le breakeven_margin_pct do YAML (igual ao engine), nao ignora a margem",
+   _piso_bt_m is not None
+   and abs(_piso_bt_m - breakeven_price(100.0, True, 0.001, 0.05 / 100.0)) < 1e-12,
+   f"{_piso_bt_m}")
+
 _bt32_off = Backtester(copy.deepcopy(cfg), profile="swing", fee_pct=0.001)
 _bt32_off.cfg["decision"]["deterministic"]["breakeven_after_fees"] = False
 ok("paridade: backtester respeita o mesmo interruptor do YAML",
