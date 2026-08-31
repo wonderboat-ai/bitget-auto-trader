@@ -669,6 +669,35 @@ class Engine:
         for symbol in list(protections):
             if symbol in open_symbols:
                 continue
+            protection = protections[symbol]
+            # Idempotência por trade (achado 30/08/2026, revisão adversarial do
+            # plano de melhorias de edge — bug pré-existente, não relacionado
+            # ao diff daquela sessão): `stop_id` guarda o tpsl_id da proteção,
+            # estável pela vida inteira da posição (a Bitget preserva o mesmo
+            # orderId através de moves de trailing — medido ao vivo em 20/08).
+            # Se um ciclo anterior já reconciliou ESTE MESMO trade_key
+            # (trade_closed já auditado, cooldown já alimentado via
+            # record_trade_close) e só a LIMPEZA falhou (I/O transitório —
+            # ver o bloco de exceção logo abaixo), a tpsl na Bitget continua
+            # respondendo status=closed PRA SEMPRE (a exchange nunca apaga uma
+            # ordem disparada). Sem este guard, cada ciclo repetiria a
+            # reconciliação inteira pro mesmo fechamento: um trade_closed NOVO
+            # na trilha e uma NOVA chamada a record_trade_close por ciclo, pra
+            # sempre — duplicando PnL/fee em qualquer agregação sobre a
+            # trilha e reacionando/escalando o cooldown do símbolo repetidamente
+            # pro MESMO stop (record_trade_close não é idempotente por id de
+            # trade, é incremento/reset puro por chamada). Aqui só se RETENTA
+            # a limpeza — nunca se re-emite o audit.
+            trade_key = protection.get("stop_id")
+            if trade_key and protection.get("_reconciled_trade_key") == trade_key:
+                log.info("Proteção de %s já reconciliada (trade %s) — só "
+                         "retentando a limpeza pendente.", symbol, trade_key)
+                try:
+                    protection_state.clear_protection(symbol)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Retentativa de limpeza de %s ainda falhou: %s",
+                                symbol, exc)
+                continue
             # Reconfirmação (achado 22/08/2026, 1º trade real nesta exchange):
             # fetch_open_positions deixou de listar uma posição genuinamente
             # aberta por 1 ciclo inteiro (lapso transitório do lado da Bitget,
@@ -702,17 +731,46 @@ class Engine:
                 deferred.add(symbol)
                 continue
             try:
-                self._handle_perp_position_closed(symbol, protections[symbol])
+                self._handle_perp_position_closed(symbol, protection)
             except Exception as exc:  # noqa: BLE001
                 log.exception("Erro apurando fechamento perp de %s: %s", symbol, exc)
                 audit("symbol_cycle_error", symbol=symbol,
                       profile="position_closed_reconcile", error=str(exc))
-            finally:
+                # NÃO marca como reconciliado aqui: a reconciliação em si
+                # falhou (o mais provável é que tenha falhado ANTES de emitir
+                # trade_closed — ver comentário em _handle_perp_position_closed
+                # sobre onde uma exceção real pode se originar), então não há
+                # garantia de que o fechamento foi auditado. Limpa do mesmo
+                # jeito que sempre limpou (comportamento inalterado por este
+                # fix — ver teste de regressão da seção 30f) para não deixar
+                # um símbolo com erro persistente preso pra sempre; só sem o
+                # marcador de idempotência, porque marcar aqui poderia
+                # esconder um fechamento nunca auditado.
                 try:
                     protection_state.clear_protection(symbol)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Falha ao limpar proteção perp de %s pós-fechamento: %s",
-                                symbol, exc)
+                except Exception as exc2:  # noqa: BLE001
+                    log.warning("Falha ao limpar proteção perp de %s pós-erro: %s",
+                                symbol, exc2)
+                continue
+            # Reconciliação bem-sucedida (trade_closed já auditado, cooldown já
+            # alimentado) — só falta a LIMPEZA. Se ela falhar, marca o trade
+            # como reconciliado (guard de idempotência no topo do loop) pra um
+            # ciclo futuro NUNCA re-auditar o mesmo fechamento, só retentar a
+            # limpeza.
+            try:
+                protection_state.clear_protection(symbol)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Falha ao limpar proteção perp de %s pós-fechamento "
+                            "(trade já reconciliado — marcando pra nunca "
+                            "reprocessar): %s", symbol, exc)
+                if trade_key:
+                    try:
+                        protection_state.mark_reconciled(symbol, trade_key)
+                    except Exception as exc2:  # noqa: BLE001
+                        log.exception("Falha ao marcar %s como reconciliado (%s) — "
+                                      "risco residual de trade_closed duplicado se "
+                                      "a limpeza continuar falhando nos próximos "
+                                      "ciclos.", symbol, exc2)
 
         # Backfill na primeira vez que uma posição perp aberta é vista sem
         # registro em protection_state — cobre posições abertas ANTES deste
@@ -770,6 +828,21 @@ class Engine:
         for symbol in list(open_symbols | self._open_symbols):
             protection = fresh_protections.get(symbol)
             if not protection or not protection.get("trailing") or not protection.get("trail_distance"):
+                continue
+            # Trade já reconciliado, só aguardando a LIMPEZA conseguir (guard
+            # de idempotência no loop de reconciliação, achado 30/08/2026):
+            # NUNCA mexer aqui. `_persist_peak_only` (dentro de
+            # _update_perp_trailing_stop) pode chamar set_protection() só com
+            # base em matemática de preço — ANTES de qualquer confirmação
+            # contra a exchange —, e set_protection() reescreve o registro
+            # INTEIRO a partir dos kwargs recebidos, sem conhecer
+            # `_reconciled_trade_key`. Deixar este loop tocar uma proteção já
+            # reconciliada apagaria o marcador (mesmo símbolo/stop_id ainda no
+            # disco, agora sem o marcador) e reabriria a janela do bug assim
+            # que a limpeza finalmente conseguisse — o próximo ciclo veria o
+            # trade_key "sumido" e reconciliaria o mesmo fechamento de novo.
+            if protection.get("_reconciled_trade_key") == protection.get("stop_id") \
+                    and protection.get("stop_id"):
                 continue
             try:
                 price = self.client.fetch_ticker(symbol).get("last")
