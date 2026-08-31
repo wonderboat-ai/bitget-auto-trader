@@ -274,7 +274,7 @@ class FakeFechaEReabreNoMesmoSimbolo(FakeSaudavel):
         return {"id": order_id, "status": "closed", "filled": None,
                 "average": 81000.0, "price": 81000.0}
 
-    def fetch_last_close_fill(self, symbol, since_ms, side):
+    def fetch_last_close_fill(self, symbol, since_ms, side, expected_size=None):
         return None  # não deveria nem ser chamado (fetch_order já confirma)
 
     def set_leverage(self, symbol, leverage):

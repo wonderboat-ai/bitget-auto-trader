@@ -1623,8 +1623,8 @@ class FakePerpClose:
             order_id, {"id": order_id, "status": "open", "filled": 0.0,
                        "average": None, "price": None})
 
-    def fetch_last_close_fill(self, symbol, since_ms, side):
-        self.calls.append(("fetch_last_close_fill", symbol, since_ms, side))
+    def fetch_last_close_fill(self, symbol, since_ms, side, expected_size=None):
+        self.calls.append(("fetch_last_close_fill", symbol, since_ms, side, expected_size))
         return type(self).CLOSE_FILL
 
     def fetch_position_tpsl(self, symbol):
@@ -2684,6 +2684,94 @@ _reset_fake_perp_trailing()
 
 
 engine_mod.BitgetClient = FakeEthQuebrado
+
+# ---------- 34. fetch_last_close_fill: reentrada rapida no mesmo simbolo
+# pegava o fill da posicao ERRADA (achado ao vivo em 30/08/2026, motor
+# rodando com o piso de breakeven fechando BTC/SOL em segundos e reabrindo
+# na hora -- padrao de reentrada que o codigo antigo nunca tinha visto sob
+# essa frequencia). O bug: `fechamentos[-1]` (o fechamento MAIS RECENTE
+# desde `since_ms`, sem limite superior) e' correto so' quando existe UM
+# fechamento na janela. Com reentrada rapida, se a reconciliacao desta
+# posicao atrasa e a PROXIMA posicao do mesmo simbolo ja fechou tambem, o
+# `[-1]` pega o fill da posicao seguinte -- size errado (nao bate nem com o
+# tracked nem com nenhum fill parcial plausivel), pnl calculado sobre
+# quantidade alheia. Corrigido somando os fechamentos a partir do MAIS
+# ANTIGO ate alcancar `expected_size` (one-way mode nunca sobrepoe duas
+# posicoes do mesmo simbolo, entao o PRIMEIRO fechamento apos `since_ms` e'
+# necessariamente desta posicao) -- testado direto contra o metodo REAL do
+# client (nao a fake de engine, que substitui o metodo inteiro e nunca
+# exercitou esta logica interna). ----------
+class FakeCcxtTradesReentrada:
+    TRADES: list = []
+
+    def fetch_my_trades(self, symbol, since_ms):
+        return type(self).TRADES
+
+
+# 34a. Fechamento em UM fill + uma reentrada que JA fechou tambem (fill mais
+# recente, quantidade menor, de uma posicao diferente) -> tem que pegar o
+# MAIS ANTIGO (desta posicao), nunca o mais recente (da proxima).
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 101.0, "amount": 2.0, "timestamp": 1000},  # fechamento DESTA posicao
+    {"side": "sell", "price": 99.0, "amount": 0.3, "timestamp": 2000},   # fechamento da PROXIMA (ja reabriu e fechou)
+]
+bc34a = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34a.exchange = FakeCcxtTradesReentrada()
+fill34a = bc34a.fetch_last_close_fill("BTC/USDT:USDT", 500, "long", expected_size=2.0)
+ok("fetch_last_close_fill: reentrada rapida -> pega o fechamento MAIS ANTIGO (desta posicao), nao o mais recente",
+   fill34a == {"average": 101.0, "filled": 2.0, "status": "closed"}, str(fill34a))
+
+# 34b. Fechamento FRAGMENTADO em 2 fills (soma bate com expected_size) +
+# reentrada que ja fechou depois -> soma so' os 2 primeiros, media ponderada
+# correta, e IGNORA o 3o (que e' de outra posicao).
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 105.0, "amount": 0.6, "timestamp": 1000},
+    {"side": "sell", "price": 105.2, "amount": 0.4, "timestamp": 1001},
+    {"side": "sell", "price": 106.0, "amount": 0.6, "timestamp": 2000},  # outra posicao
+]
+bc34b = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34b.exchange = FakeCcxtTradesReentrada()
+fill34b = bc34b.fetch_last_close_fill("SOL/USDT:USDT", 500, "long", expected_size=1.0)
+media34b = (0.6 * 105.0 + 0.4 * 105.2) / 1.0
+ok("fetch_last_close_fill: fechamento fragmentado soma os fills certos (media ponderada), ignora fill de outra posicao",
+   fill34b is not None and abs(fill34b["average"] - media34b) < 1e-9
+   and abs(fill34b["filled"] - 1.0) < 1e-9, str(fill34b))
+
+# 34c. Sem expected_size (chamador legado/teste) -> cai pro PRIMEIRO
+# fechamento da janela, nao o ultimo (mesmo raciocinio, sem o tamanho pra
+# guiar a soma).
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 100.0, "amount": 1.0, "timestamp": 1000},
+    {"side": "sell", "price": 90.0, "amount": 0.5, "timestamp": 2000},
+]
+bc34c = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34c.exchange = FakeCcxtTradesReentrada()
+fill34c = bc34c.fetch_last_close_fill("ETH/USDT:USDT", 500, "long")
+ok("fetch_last_close_fill: sem expected_size, cai pro PRIMEIRO fechamento (nao mais o ultimo)",
+   fill34c == {"average": 100.0, "filled": 1.0, "status": "closed"}, str(fill34c))
+
+# 34d. Trades fora de ordem cronologica na resposta da exchange (nao
+# garantido pelo ccxt) -> ordena por timestamp antes de decidir.
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "sell", "price": 99.0, "amount": 0.3, "timestamp": 2000},   # mais recente, vem PRIMEIRO na lista
+    {"side": "sell", "price": 101.0, "amount": 2.0, "timestamp": 1000},  # mais antigo, vem DEPOIS na lista
+]
+bc34d = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34d.exchange = FakeCcxtTradesReentrada()
+fill34d = bc34d.fetch_last_close_fill("BNB/USDT:USDT", 500, "long", expected_size=2.0)
+ok("fetch_last_close_fill: reordena por timestamp antes de somar (ccxt nao garante ordem)",
+   fill34d == {"average": 101.0, "filled": 2.0, "status": "closed"}, str(fill34d))
+
+# 34e. SHORT: close_side vira 'buy'; mesma logica de somar do mais antigo.
+FakeCcxtTradesReentrada.TRADES = [
+    {"side": "buy", "price": 50.0, "amount": 3.0, "timestamp": 1000},
+    {"side": "buy", "price": 55.0, "amount": 1.0, "timestamp": 2000},  # proxima posicao short
+]
+bc34e = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc34e.exchange = FakeCcxtTradesReentrada()
+fill34e = bc34e.fetch_last_close_fill("XRP/USDT:USDT", 500, "short", expected_size=3.0)
+ok("fetch_last_close_fill: short usa close_side='buy' e a mesma logica de reentrada",
+   fill34e == {"average": 50.0, "filled": 3.0, "status": "closed"}, str(fill34e))
 
 
 print()

@@ -564,7 +564,8 @@ class BitgetClient:
         return r
 
     def fetch_last_close_fill(self, symbol: str, since_ms: int | None,
-                              side: str) -> dict[str, Any] | None:
+                              side: str, expected_size: float | None = None
+                              ) -> dict[str, Any] | None:
         """O preenchimento que FECHOU a posição, procurado nos trades da conta.
 
         Existe porque, na Bitget, consultar a ordem de proteção quase nunca
@@ -584,7 +585,30 @@ class BitgetClient:
         distingue as duas), e escolher errado marcaria um trade como fechado
         com o preço de um evento não relacionado. Sem `since_ms`, recusar em
         vez de adivinhar — o chamador cai no alvo do stop, que é honesto sobre
-        ser aproximado."""
+        ser aproximado.
+
+        `expected_size` (30/08/2026): o tamanho protegido da posição sendo
+        reconciliada. Achado ao vivo com reentrada rápida no mesmo símbolo
+        (BTC/SOL reabrindo em segundos após fechar, sessão de 30/08): pegar o
+        fechamento MAIS RECENTE (`fechamentos[-1]`) é seguro só quando existe
+        UM fechamento na janela desde `since_ms` — mas essa janela não tem
+        limite superior, e `since_ms` sozinho não distingue "o fechamento
+        DESTA posição" de "o fechamento da PRÓXIMA, que já reabriu e fechou de
+        novo antes desta reconciliação rodar". Nesse caso `[-1]` pega o fill
+        da posição ERRADA — `size` sai de um trade alheio, e o `pnl_usdt`
+        reportado usa esse tamanho errado (confirmado ao vivo: fechamentos
+        auditados com size que não batia nem com o tracked nem com nenhum
+        fill parcial plausível daquela posição).
+        Corrigido somando os fechamentos a partir do MAIS ANTIGO — o primeiro
+        trade do lado de fechamento depois que ESTA posição abriu é
+        necessariamente dela (one-way mode nunca sobrepõe duas posições do
+        mesmo símbolo) — até a soma alcançar `expected_size`. Isso também
+        resolve de vez a aproximação antiga para fechamento fragmentado em
+        múltiplos fills: antes pegava só o ÚLTIMO pedaço (subestimava o
+        size); agora soma os pedaços certos. Sem `expected_size` (chamador
+        legado/teste que não informa o tamanho), cai para o PRIMEIRO
+        fechamento da janela em vez do último — ainda mais seguro que o
+        comportamento anterior, pelo mesmo raciocínio."""
         if since_ms is None:
             log.warning("fetch_last_close_fill(%s) sem âncora temporal — "
                         "recusando (posição sem opened_ts registrado)", symbol)
@@ -595,13 +619,35 @@ class BitgetClient:
         except Exception as exc:  # noqa: BLE001
             log.warning("Sem trades para apurar o fechamento de %s: %s", symbol, exc)
             return None
-        fechamentos = [t for t in trades if t.get("side") == close_side and t.get("price")]
+        fechamentos = sorted(
+            (t for t in trades if t.get("side") == close_side and t.get("price")),
+            key=lambda t: t.get("timestamp") or 0,
+        )
         if not fechamentos:
             return None
-        # O mais recente. Se o fechamento foi parcelado em vários fills, esta é
-        # uma aproximação — assumida conscientemente, e melhor que o alvo do
-        # stop, que é a alternativa.
-        t = fechamentos[-1]
+
+        if expected_size and expected_size > 0:
+            total_qty = 0.0
+            weighted_sum = 0.0
+            for t in fechamentos:
+                qty = float(t.get("amount") or 0)
+                if qty <= 0:
+                    continue
+                total_qty += qty
+                weighted_sum += qty * float(t["price"])
+                if total_qty >= expected_size * 0.999:
+                    break
+            if total_qty <= 0:
+                return None
+            return {
+                "average": weighted_sum / total_qty,
+                "filled": total_qty,
+                "status": "closed",
+            }
+
+        # Sem tamanho esperado pra guiar a soma: o PRIMEIRO fechamento da
+        # janela (nunca o último — pode ser de uma reentrada seguinte).
+        t = fechamentos[0]
         return {
             "average": float(t["price"]),
             "filled": float(t.get("amount") or 0),

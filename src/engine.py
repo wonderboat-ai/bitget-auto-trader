@@ -531,7 +531,7 @@ class Engine:
             # trilha seria sempre aproximado.
             try:
                 fill = self.client.fetch_last_close_fill(
-                    symbol, protection.get("opened_ts"), side)
+                    symbol, protection.get("opened_ts"), side, expected_size=size)
             except Exception as exc:  # noqa: BLE001
                 log.warning("Sem fill de fechamento para %s: %s", symbol, exc)
                 fill = None
