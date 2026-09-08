@@ -1873,19 +1873,22 @@ ok("perp: protecao de AMBOS limpa mesmo assim (finally roda independente do resu
    "BAD/USDT:USDT" not in protection_state.load()
    and "GOOD/USDT:USDT" not in protection_state.load())
 
-# 30g. spot/dry_run: _check_perp_exits() é no-op de propósito.
+# 30g. dry_run: _check_perp_exits() é no-op de propósito, independente de
+# mercado (09/2026: desde a unificação perp+spot em _check_perp_exits, o
+# guard de market_type=="spot" foi REMOVIDO — só dry_run continua causando
+# no-op aqui; cobertura de que spot é genuinamente PROCESSADO agora vive na
+# seção 37).
 _reset_fake_perp_close()
 AUDIT.unlink(missing_ok=True)
 engine_mod.BitgetClient = FakePerpClose
-eng30g_spot = engine_mod.Engine(dry_run=False)
-eng30g_spot.market_type = "spot"
+eng30g = engine_mod.Engine(dry_run=True)
 protection_state.set_protection("NOOP1/USDT", entry_price=1.0, take_profit=1.1, stop_price=0.9)
-eng30g_spot._open_symbols = set()
-deferred30g_spot = eng30g_spot._check_perp_exits()
-ok("perp: market_type=spot -> _check_perp_exits e no-op (nao mexe na protecao)",
+eng30g._open_symbols = set()
+deferred30g = eng30g._check_perp_exits()
+ok("dry_run: _check_perp_exits e no-op (nao mexe na protecao)",
    "NOOP1/USDT" in protection_state.load())
-ok("bug#3: no-op de spot devolve conjunto adiado VAZIO, nao None (run_once "
-   "faz `| deferred_symbols` sem guard extra)", deferred30g_spot == set(), str(deferred30g_spot))
+ok("bug#3: no-op de dry_run devolve conjunto adiado VAZIO, nao None (run_once "
+   "faz `| deferred_symbols` sem guard extra)", deferred30g == set(), str(deferred30g))
 protection_state.clear_protection("NOOP1/USDT")
 
 eng30g_dry = engine_mod.Engine(dry_run=True)
@@ -3195,6 +3198,369 @@ ok("perp trade_closed: fill_slippage_pct SHORT inverte o sinal cru -> "
 _reset_fake_perp_close()
 
 
+# ---------- 36. executor: reancoragem PRE-ordem contra preco AO VIVO (03/09/2026,
+# achado ao vivo: BTC/XRP em perp ficaram ~50min seguidos rejeitados pela Bitget
+# -- codigos 25650/25652/40725 -- durante um rally rapido em que o candle de 4h
+# do perfil swing nao tinha virado). Revisao adversarial (Workflow, 7 agentes)
+# antes de qualquer linha de codigo achou a landmine que estes testes existem
+# pra travar: decision.stop_price e' lido DUAS vezes (aqui, na entrada, e na
+# reancoragem POS-fill logo abaixo, via price_drift) -- mutar o original in-place
+# duplicaria o deslocamento silenciosamente em todo trade. ----------
+class FakePerpEntryComTicker(FakePerpEntryConfirmavel):
+    """Acrescenta fetch_ticker -- mesmo formato ccxt-like ja usado em
+    FakePerpTrailing.fetch_ticker (secao 31). TICKER_LAST controla o
+    comportamento: numero -> sucesso; instancia de Exception -> fetch_ticker
+    levanta (simula falha de rede)."""
+
+    TICKER_LAST = None
+
+    def fetch_ticker(self, symbol):
+        self.calls.append(("fetch_ticker", symbol))
+        if isinstance(self.TICKER_LAST, Exception):
+            raise self.TICKER_LAST
+        return {"last": self.TICKER_LAST}
+
+
+# Isola esta secao de qualquer cooldown/kill-switch deixado por trades de
+# BTC/ETH fechados nas secoes anteriores (34/35 fecham varios stop_loss
+# reais em BTC/USDT:USDT) -- sem isto, RiskManager.evaluate() vetaria os
+# sinais desta secao por cooldown ativo, e os testes abaixo falhariam
+# silenciosamente por um motivo que nao tem nada a ver com o que testam.
+cooldown_state.STATE_PATH.unlink(missing_ok=True)
+kill_switch_state.STATE_PATH.unlink(missing_ok=True)
+
+# 36a/36d/36j (LONG): entry=100/stop=95/tp=110, ticker ao vivo=105 (rally de
+# +5 desde o candle fechado que gerou o sinal) -> os DOIS gatilhos deslocam
+# +5, preservando a distancia de risco de 5 usada no sizing. real_fill=100.0
+# (igual ao entry_price do sinal) isola o efeito PRE-ordem do POS-fill
+# (price_drift=0, bloco de move_stop_loss/move_take_profit nem roda).
+sig36a = Signal(symbol="BTC/USDT:USDT", direction=Direction.LONG, conviction=0.8,
+                entry_price=100.0, stop_price=95.0, take_profit=110.0,
+                profile="swing", rationale="teste reancoragem pre-ordem LONG")
+d36a = RiskManager(cfg, environment="testnet").evaluate(sig36a, state, funding_rate=-0.005, data_age_sec=0)
+
+AUDIT.unlink(missing_ok=True)
+protection_state.clear_protection("BTC/USDT:USDT")
+fpt36a = FakePerpEntryComTicker(real_fill=100.0)
+fpt36a.TICKER_LAST = 105.0
+Executor(fpt36a, dry_run=False).execute(sig36a, d36a)
+create_calls36a = [c for c in fpt36a.calls if c[0] == "create_order"]
+params36a = create_calls36a[0][3] if create_calls36a else {}
+ok("reancoragem PRE-ordem LONG: entry_params.stopLoss vai deslocado pelo drift (95 -> 100)",
+   abs(params36a.get("stopLoss", {}).get("triggerPrice", -1) - 100.0) < 1e-9, str(params36a))
+ok("reancoragem PRE-ordem LONG: entry_params.takeProfit vai deslocado pelo drift (110 -> 115)",
+   abs(params36a.get("takeProfit", {}).get("triggerPrice", -1) - 115.0) < 1e-9, str(params36a))
+ok("reancoragem PRE-ordem: preserva a distancia de risco original (nao recalcula do zero) "
+   "-- |stop enviado - preco ao vivo| == |stop aprovado pelo risco - entry_price do sinal|",
+   abs(abs(params36a.get("stopLoss", {}).get("triggerPrice", -1) - fpt36a.TICKER_LAST)
+       - abs(d36a.stop_price - sig36a.entry_price)) < 1e-9)
+ok("reancoragem PRE-ordem NAO muta decision.stop_price nem signal.take_profit (landmine "
+   "achada na revisao adversarial: mutar aqui duplicaria o drift na reancoragem POS-fill, "
+   "que releria decision.stop_price ja deslocado e somaria o drift de novo em cima)",
+   d36a.stop_price == 95.0 and sig36a.take_profit == 110.0,
+   f"decision.stop_price={d36a.stop_price} signal.take_profit={sig36a.take_profit}")
+ev36a = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+oe36a = [e for e in ev36a if e["event"] == "order_executed"]
+ok("order_executed audita pre_order_drift/pre_order_drift_r (telemetria pra medir o "
+   "fenomeno de 03/09 antes de qualquer decisao futura de limiar de risco)",
+   len(oe36a) == 1 and abs(oe36a[0]["pre_order_drift"] - 5.0) < 1e-9
+   and abs(oe36a[0]["pre_order_drift_r"] - 1.0) < 1e-9, str(oe36a))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+
+# 36b (SHORT): entry=100/stop=105/tp=90, ticker ao vivo=95 (preco caiu, a favor
+# do short) -> os dois gatilhos deslocam -5. Formula e' a MESMA translacao do
+# LONG (sem if is_long) -- por isso e' estruturalmente incapaz de inverter a
+# direcao, a classe de bug mais recorrente ja vista neste projeto.
+sig36b = Signal(symbol="ETH/USDT:USDT", direction=Direction.SHORT, conviction=0.8,
+                entry_price=100.0, stop_price=105.0, take_profit=90.0,
+                profile="swing", rationale="teste reancoragem pre-ordem SHORT")
+d36b = RiskManager(cfg, environment="testnet").evaluate(sig36b, state, funding_rate=-0.005, data_age_sec=0)
+
+AUDIT.unlink(missing_ok=True)
+protection_state.clear_protection("ETH/USDT:USDT")
+fpt36b = FakePerpEntryComTicker(real_fill=100.0)
+fpt36b.TICKER_LAST = 95.0
+Executor(fpt36b, dry_run=False).execute(sig36b, d36b)
+create_calls36b = [c for c in fpt36b.calls if c[0] == "create_order"]
+params36b = create_calls36b[0][3] if create_calls36b else {}
+ok("reancoragem PRE-ordem SHORT: entry_params.stopLoss deslocado pelo drift (105 -> 100)",
+   abs(params36b.get("stopLoss", {}).get("triggerPrice", -1) - 100.0) < 1e-9, str(params36b))
+ok("reancoragem PRE-ordem SHORT: entry_params.takeProfit deslocado pelo drift (90 -> 85)",
+   abs(params36b.get("takeProfit", {}).get("triggerPrice", -1) - 85.0) < 1e-9, str(params36b))
+protection_state.clear_protection("ETH/USDT:USDT")
+
+
+# 36e: releitura do ticker LEVANTA (rede) -> nunca aborta a entrada, cai no
+# comportamento de sempre (entry_params com os valores do SINAL, sem drift),
+# e a falha e' AUDITADA (nao fica muda).
+sig36e = Signal(symbol="BTC/USDT:USDT", direction=Direction.LONG, conviction=0.8,
+                entry_price=100.0, stop_price=95.0, take_profit=110.0,
+                profile="swing", rationale="teste falha na releitura pre-ordem")
+d36e = RiskManager(cfg, environment="testnet").evaluate(sig36e, state, funding_rate=-0.005, data_age_sec=0)
+
+AUDIT.unlink(missing_ok=True)
+protection_state.clear_protection("BTC/USDT:USDT")
+fpt36e = FakePerpEntryComTicker(real_fill=100.0)
+fpt36e.TICKER_LAST = RuntimeError("timeout simulado na releitura pre-ordem")
+Executor(fpt36e, dry_run=False).execute(sig36e, d36e)
+create_calls36e = [c for c in fpt36e.calls if c[0] == "create_order"]
+ok("releitura pre-ordem falha: create_order AINDA e chamado (entrada nao aborta por causa "
+   "disso -- um blip transitorio de rede nao pode bloquear uma entrada que hoje seria "
+   "tentada normalmente)",
+   len(create_calls36e) == 1, str(fpt36e.calls))
+params36e = create_calls36e[0][3] if create_calls36e else {}
+ok("releitura pre-ordem falha: entry_params sai com os valores do SINAL, sem drift "
+   "(fallback seguro, comportamento anterior ao fix)",
+   abs(params36e.get("stopLoss", {}).get("triggerPrice", -1) - 95.0) < 1e-9
+   and abs(params36e.get("takeProfit", {}).get("triggerPrice", -1) - 110.0) < 1e-9, str(params36e))
+ev36e = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+ok("releitura pre-ordem falha: AUDITADA (pre_order_price_reread_failed, nunca muda)",
+   len([e for e in ev36e if e["event"] == "pre_order_price_reread_failed"]) == 1, str(ev36e))
+oe36e = [e for e in ev36e if e["event"] == "order_executed"]
+ok("order_executed: pre_order_drift fica 0.0 quando a releitura falha (nunca None/ausente)",
+   len(oe36e) == 1 and oe36e[0]["pre_order_drift"] == 0.0
+   and oe36e[0]["pre_order_drift_r"] == 0.0, str(oe36e))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+
+# 36f: last invalido (0 e NaN) -- mesma classe de bug "0/NaN tratado como
+# confirmado" ja corrigida 3x neste projeto (fetch_balance_usdt, entry_price,
+# fill_price). Tratado como falha, mesmo caminho do teste 36e.
+for _valor_invalido, _rotulo in ((0.0, "zero"), (float("nan"), "NaN")):
+    sig36f = Signal(symbol="BTC/USDT:USDT", direction=Direction.LONG, conviction=0.8,
+                    entry_price=100.0, stop_price=95.0, take_profit=110.0,
+                    profile="swing", rationale=f"teste last invalido ({_rotulo})")
+    d36f = RiskManager(cfg, environment="testnet").evaluate(
+        sig36f, state, funding_rate=-0.005, data_age_sec=0)
+    AUDIT.unlink(missing_ok=True)
+    protection_state.clear_protection("BTC/USDT:USDT")
+    fpt36f = FakePerpEntryComTicker(real_fill=100.0)
+    fpt36f.TICKER_LAST = _valor_invalido
+    Executor(fpt36f, dry_run=False).execute(sig36f, d36f)
+    create_calls36f = [c for c in fpt36f.calls if c[0] == "create_order"]
+    params36f = create_calls36f[0][3] if create_calls36f else {}
+    ok(f"releitura pre-ordem com last={_rotulo}: tratado como invalido, cai no fallback",
+       abs(params36f.get("stopLoss", {}).get("triggerPrice", -1) - 95.0) < 1e-9, str(params36f))
+    ev36f = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+    ok(f"releitura pre-ordem com last={_rotulo}: AUDITADA como falha",
+       len([e for e in ev36f if e["event"] == "pre_order_price_reread_failed"]) == 1, str(ev36f))
+    protection_state.clear_protection("BTC/USDT:USDT")
+
+
+# 36g: a releitura PRE-ordem nao interfere na reancoragem POS-fill (bug #26) --
+# os dois mecanismos operam sobre janelas de tempo diferentes e NAO podem se
+# somar nem se cancelar. Ticker pre-ordem diz 105 (drift pre-ordem=5), mas o
+# FILL real vem 108 (drift pos-fill=8, calculado a partir de fill_price REAL,
+# nao do ticker) -- a reancoragem pos-fill tem que usar 8, nunca 5 nem 13.
+sig36g = Signal(symbol="BTC/USDT:USDT", direction=Direction.LONG, conviction=0.8,
+                entry_price=100.0, stop_price=95.0, take_profit=110.0,
+                profile="swing", rationale="teste independencia pre-ordem vs pos-fill")
+d36g = RiskManager(cfg, environment="testnet").evaluate(sig36g, state, funding_rate=-0.005, data_age_sec=0)
+
+AUDIT.unlink(missing_ok=True)
+protection_state.clear_protection("BTC/USDT:USDT")
+fpt36g = FakePerpEntryComTicker(real_fill=108.0)
+fpt36g.TICKER_LAST = 105.0
+Executor(fpt36g, dry_run=False).execute(sig36g, d36g)
+moves36g = [c for c in fpt36g.calls if c[0] in ("move_stop_loss", "move_take_profit")]
+drift_pos_fill36g = fpt36g.real_fill - sig36g.entry_price  # = 8
+esperado_stop36g = d36g.stop_price + drift_pos_fill36g       # 95 + 8 = 103
+esperado_tp36g = sig36g.take_profit + drift_pos_fill36g      # 110 + 8 = 118
+ok("pre-ordem NAO interfere na reancoragem POS-fill: move_stop_loss usa o drift do FILL "
+   "real (8), nao o drift pre-ordem (5) nem a soma dos dois (13) -- os dois mecanismos "
+   "operam de forma independente, sem se somar nem se cancelar",
+   any(c[0] == "move_stop_loss" and abs(c[1] - esperado_stop36g) < 1e-9 for c in moves36g),
+   str(moves36g))
+ok("pre-ordem NAO interfere na reancoragem POS-fill: move_take_profit idem",
+   any(c[0] == "move_take_profit" and abs(c[1] - esperado_tp36g) < 1e-9 for c in moves36g),
+   str(moves36g))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+
+# 36h: em spot, a releitura pre-ordem TAMBEM roda (09/2026 -- a Bitget aceita
+# bracket nativo em spot igual perp, confirmado ao vivo por
+# probe_bitget_spot.py --open; o guard perp-only foi removido de
+# executor.py). Alem disso, o "amount" de uma ordem MARKET BUY em spot
+# precisa ir em moeda de COTACAO (USDT), nao em moeda base -- achado da
+# mesma sondagem (doc oficial da Bitget, api-doc/uta/trade/Place-Order:
+# "For market buy orders, the unit is quote coin").
+sig36h = Signal(symbol="BTC/USDT:USDT", direction=Direction.LONG, conviction=0.8,
+                entry_price=100.0, stop_price=95.0, take_profit=110.0,
+                profile="swing", rationale="teste releitura pre-ordem roda em spot tambem")
+d36h = RiskManager(cfg, environment="testnet").evaluate(sig36h, state, funding_rate=-0.005, data_age_sec=0)
+
+AUDIT.unlink(missing_ok=True)
+protection_state.clear_protection("BTC/USDT:USDT")
+fpt36h = FakePerpEntryComTicker(real_fill=100.0)
+fpt36h.TICKER_LAST = 105.0
+Executor(fpt36h, dry_run=False, market_type="spot").execute(sig36h, d36h)
+ok("releitura pre-ordem TAMBEM roda em spot (unificado com perp em 09/2026)",
+   any(c[0] == "fetch_ticker" for c in fpt36h.calls), str(fpt36h.calls))
+create_calls36h = [c for c in fpt36h.calls if c[0] == "create_order"]
+ok("spot ganha bracket na entrada igual perp: stopLoss/takeProfit deslocados pelo drift (95->100, 110->115)",
+   len(create_calls36h) == 1
+   and abs(create_calls36h[0][3].get("stopLoss", {}).get("triggerPrice", -1) - 100.0) < 1e-9
+   and abs(create_calls36h[0][3].get("takeProfit", {}).get("triggerPrice", -1) - 115.0) < 1e-9,
+   str(create_calls36h))
+esperado_amount36h = d36h.position_size * sig36h.entry_price
+ok("MARKET BUY em spot: 'amount' enviado em USDT (custo = size teorico em BASE * "
+   "signal.entry_price), NAO em BTC -- sem isto a ordem seria interpretada como "
+   "'gaste size USDT', ordens de grandeza menor que o pretendido",
+   len(create_calls36h) == 1 and abs(create_calls36h[0][2] - esperado_amount36h) < 1e-9,
+   str(create_calls36h))
+ok("MARKET BUY em spot: price=None mesmo com bracket anexado (senao a perna de "
+   "protecao viraria stop LIMIT -- bitget_client.create_order levantaria ValueError)",
+   len(create_calls36h) == 1 and create_calls36h[0][4] is None, str(create_calls36h))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+
+# 36i: sinal com trailing/sem take_profit -- entry_params nunca ganha a chave
+# "takeProfit", mesmo com drift != 0 (mantem o guard `if take_profit` ja
+# existente na linha da montagem de entry_params).
+sig36i = Signal(symbol="BTC/USDT:USDT", direction=Direction.LONG, conviction=0.8,
+                entry_price=100.0, stop_price=95.0, take_profit=None,
+                profile="swing", rationale="teste trailing sem take_profit",
+                trailing=True)
+d36i = RiskManager(cfg, environment="testnet").evaluate(sig36i, state, funding_rate=-0.005, data_age_sec=0)
+
+AUDIT.unlink(missing_ok=True)
+protection_state.clear_protection("BTC/USDT:USDT")
+fpt36i = FakePerpEntryComTicker(real_fill=100.0)
+fpt36i.TICKER_LAST = 105.0
+Executor(fpt36i, dry_run=False).execute(sig36i, d36i)
+create_calls36i = [c for c in fpt36i.calls if c[0] == "create_order"]
+params36i = create_calls36i[0][3] if create_calls36i else {}
+ok("releitura pre-ordem com trailing/sem take_profit: entry_params NUNCA ganha chave "
+   "'takeProfit' mesmo com drift != 0, mas stopLoss continua deslocado",
+   "takeProfit" not in params36i
+   and abs(params36i.get("stopLoss", {}).get("triggerPrice", -1) - 100.0) < 1e-9,
+   str(params36i))
+protection_state.clear_protection("BTC/USDT:USDT")
+
+
+# ---------- 37. Fase 3 (motor spot real, 09/2026): fetch_spot_holdings/
+# fetch_free_base implementados de verdade (eram stubs NotImplementedError),
+# _portfolio_state reaproveitando 'positions' tambem em spot, e boot REAL do
+# Engine() com market.type: spot no YAML (sem override manual pos-construcao,
+# que era como os 2 unicos pontos de contato com spot na suite ate aqui
+# contornavam o guard antigo). ----------
+class FakeCcxtUtaAssets:
+    ASSETS: list = []
+    TICKER: dict = {}
+
+    def privateUtaGetV3AccountAssets(self, params=None):
+        return {"data": {"assets": self.ASSETS}}
+
+    def fetch_ticker(self, symbol):
+        v = self.TICKER.get(symbol)
+        if isinstance(v, Exception):
+            raise v
+        return {"last": v}
+
+
+bc37 = bitget_client_mod.BitgetClient.__new__(bitget_client_mod.BitgetClient)
+bc37.exchange = FakeCcxtUtaAssets()
+bc37.exchange.ASSETS = [
+    {"coin": "BTC", "balance": "0.05", "available": "0.03", "locked": "0.02"},
+    {"coin": "USDT", "balance": "100.0", "available": "100.0", "locked": "0"},
+]
+
+ok("fetch_free_base: devolve 'available' (saldo LIVRE, nao travado em tpsl), nao 'balance'",
+   abs(bc37.fetch_free_base("BTC/USDT") - 0.03) < 1e-9)
+ok("fetch_free_base: moeda ausente na lista de assets -> 0.0 (nunca excecao)",
+   bc37.fetch_free_base("ETH/USDT") == 0.0)
+
+bc37.exchange.TICKER = {"BTC/USDT": 50000.0}
+hold37c = bc37.fetch_spot_holdings(["BTC/USDT"])
+ok("fetch_spot_holdings: usa 'balance' (posicao INTEIRA, inclui o travado em tpsl), nao 'available'",
+   len(hold37c) == 1 and abs(hold37c[0]["contracts"] - 0.05) < 1e-9, str(hold37c))
+ok("fetch_spot_holdings: shape identico a fetch_open_positions (side/entryPrice/leverage/notional)",
+   hold37c[0]["side"] == "long" and hold37c[0]["entryPrice"] is None
+   and hold37c[0]["leverage"] == 1
+   and abs(hold37c[0]["notional"] - 0.05 * 50000.0) < 1e-6, str(hold37c))
+
+ok("fetch_spot_holdings: simbolo sem holding nenhum (qty<=0) fica de fora da lista",
+   bc37.fetch_spot_holdings(["XRP/USDT"]) == [])
+
+AUDIT.unlink(missing_ok=True)
+bc37.exchange.TICKER = {"BTC/USDT": RuntimeError("falha de rede simulada")}
+hold37e = bc37.fetch_spot_holdings(["BTC/USDT"])
+ok("fetch_spot_holdings: falha ao ler PRECO nunca remove o simbolo -- mesmo fail-safe de "
+   "fetch_open_positions (subestimar exposicao deixaria o risco aprovar entrada que deveria vetar)",
+   len(hold37e) == 1 and hold37e[0]["notional"] == 0.0, str(hold37e))
+ev37e = [json.loads(l) for l in AUDIT.read_text(encoding="utf-8").splitlines()]
+ok("fetch_spot_holdings: falha de preco e' auditada como position_notional_unresolved",
+   any(e["event"] == "position_notional_unresolved" and e["symbol"] == "BTC/USDT" for e in ev37e),
+   str(ev37e))
+
+bc37.exchange.ASSETS = [{"coin": "XRP", "balance": "1.0", "available": "1.0", "locked": "0"}]
+bc37.exchange.TICKER = {"XRP/USDT": 1.0}  # notional=1.0 USDT, abaixo do SPOT_DUST_USDT (10.0)
+ok("fetch_spot_holdings: holding abaixo de SPOT_DUST_USDT e' filtrado (poeira)",
+   bc37.fetch_spot_holdings(["XRP/USDT"]) == [])
+
+
+# 37g: _portfolio_state() reaproveita 'positions' pre-buscado tambem em SPOT
+# (antes desta correcao, so' o ramo perp reaproveitava -- spot SEMPRE buscava
+# de novo via fetch_spot_holdings, ignorando qualquer argumento recebido).
+class FakeContaSpotPositions:
+    def __init__(self, *a, **k):
+        self.fetch_spot_holdings_calls = 0
+
+    def fetch_balance_usdt(self):
+        return 500.0
+
+    def fetch_spot_holdings(self, symbols):
+        self.fetch_spot_holdings_calls += 1
+        return [{"symbol": "NAOPASSADO/USDT", "notional": 10.0}]
+
+
+engine_mod.BitgetClient = FakeContaSpotPositions
+eng37g = engine_mod.Engine(dry_run=True)
+eng37g.market_type = "spot"
+eng37g._portfolio_state(positions=[{"symbol": "PASSADO/USDT", "notional": 20.0}])
+ok("spot: _portfolio_state COM positions explicito reaproveita a lista (fetch_spot_holdings NAO chamado)",
+   eng37g.client.fetch_spot_holdings_calls == 0 and "PASSADO/USDT" in eng37g._open_symbols,
+   str(eng37g._open_symbols))
+eng37g._portfolio_state()
+ok("spot: _portfolio_state SEM positions busca sozinho via fetch_spot_holdings",
+   eng37g.client.fetch_spot_holdings_calls == 1 and "NAOPASSADO/USDT" in eng37g._open_symbols,
+   str(eng37g._open_symbols))
+
+
+# 37h: boot REAL do Engine() com market.type: spot no YAML -- sem override
+# manual pos-construcao. Prova que o guard RuntimeError foi genuinamente
+# removido (nao so' contornado pelos testes), e que default_type="spot"
+# propaga ate o BitgetClient.
+import yaml  # noqa: E402
+import tempfile  # noqa: E402
+
+cfg37h = copy.deepcopy(cfg)
+cfg37h["market"]["type"] = "spot"
+with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as fh37h:
+    yaml.safe_dump(cfg37h, fh37h)
+    path37h = fh37h.name
+
+
+class FakeContaSpotBoot:
+    def __init__(self, *a, **k):
+        pass
+
+
+engine_mod.BitgetClient = FakeContaSpotBoot
+try:
+    eng37h = engine_mod.Engine(dry_run=True, risk_config_path=path37h)
+    boot37h_ok = True
+    boot37h_err = None
+except Exception as exc:  # noqa: BLE001
+    boot37h_ok = False
+    boot37h_err = exc
+finally:
+    os.unlink(path37h)
+ok("boot REAL do Engine() com market.type: spot no YAML NAO levanta mais RuntimeError",
+   boot37h_ok, str(boot37h_err))
+ok("Engine() com market.type: spot propaga market_type='spot' pro proprio engine e pro executor",
+   boot37h_ok and eng37h.market_type == "spot" and eng37h.executor.market_type == "spot")
 
 
 print()

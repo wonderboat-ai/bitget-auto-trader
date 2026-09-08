@@ -20,9 +20,16 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="Executa um único ciclo e sai")
     parser.add_argument("--live", action="store_true", help="Desativa DRY_RUN (envia ordens)")
     parser.add_argument("--interval", type=int, default=60, help="Segundos entre ciclos")
+    parser.add_argument("--config", default=None,
+                        help="Caminho alternativo pro risk_config.yaml (multi-instância; "
+                             "default = config/risk_config.yaml)")
+    parser.add_argument("--credentials-prefix", default="BITGET_MAINNET_API",
+                        help="Prefixo das env vars de credencial, ex. BITGET_SPOT_API "
+                             "(default = BITGET_MAINNET_API, o motor perp de sempre)")
     args = parser.parse_args()
 
-    engine = Engine(dry_run=not args.live)
+    engine = Engine(dry_run=not args.live, risk_config_path=args.config,
+                    credentials_key_prefix=args.credentials_prefix)
     if args.once:
         engine.run_once()
     else:

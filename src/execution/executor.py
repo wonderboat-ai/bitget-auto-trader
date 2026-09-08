@@ -6,6 +6,7 @@ permite paper trading puro mesmo conectado à testnet.
 """
 from __future__ import annotations
 
+import math
 import time
 
 from src.execution import protection_state
@@ -64,10 +65,16 @@ class Executor:
                             "— proteção cai no clamp conservador (size teórico)",
                             signal.symbol, exc)
 
-        # No spot, market-buy precisa do preço de referência para contas
-        # clássicas (o ccxt calcula o custo amount*price); em conta unificada
-        # ele apenas define o custo do mesmo jeito. Sem efeito em perp.
-        entry_price = signal.entry_price if self.market_type == "spot" else None
+        # `price=None` sempre, nos dois mercados: com bracket anexado
+        # (stopLoss/takeProfit — ver abaixo), a Bitget EXIGE isso —
+        # bitget_client.create_order levanta ValueError se receber `price`
+        # junto com stopLoss/takeProfit (a perna de proteção viraria stop
+        # LIMIT). A hipótese antiga ("spot precisa do preço de referência
+        # pra contas clássicas") era herança direta da Bybit, nunca
+        # revalidada pra Bitget UTA — refutada pela sondagem de 09/2026
+        # (probe_bitget_spot.py --open: bracket nativo funciona em spot,
+        # com price=None, igual perp).
+        entry_price = None
         # A PROTEÇÃO NASCE JUNTO COM A ENTRADA (Bitget, 20/08/2026).
         # Isto substitui o `set_stop_loss` separado da era Bybit e é a única
         # forma de criar a proteção aqui: na Bitget, stop e take-profit são UMA
@@ -84,12 +91,96 @@ class Executor:
         # a posição nasceria sem TP, ou sem stop, sem erro nenhum.
         # `price=None` também importa: com preço, a perna vira stop LIMIT, que
         # não preenche num gap.
+        # RE-ANCORAGEM PRÉ-ORDEM (03/09/2026, achado ao vivo: BTC/XRP em
+        # perp ficaram ~50min seguidos rejeitados pela Bitget — códigos
+        # 25650/25652/40725 — durante um rally rápido em que o candle de 4h
+        # do perfil swing não tinha virado). `decision.stop_price`/
+        # `signal.take_profit` são calculados sobre `signal.entry_price`
+        # (close do último candle FECHADO, ver market_data.build_snapshot)
+        # — se o preço andou muito entre esse fechamento e o envio da
+        # ordem, o gatilho fica do lado errado do preço AO VIVO e a Bitget
+        # rejeita a `tpsl` inteira, ANTES de qualquer fill. A reancoragem
+        # pós-fill logo abaixo (`price_drift`) nunca chega a rodar nesse
+        # caso — ela só corrige DEPOIS que a ordem já foi aceita.
+        #
+        # Reancora aqui contra o preço ao vivo (`fetch_ticker`, já usado do
+        # lado de SAÍDA em engine.py, nunca antes no lado de entrada) com o
+        # MESMO princípio de sempre: TRANSLAÇÃO — desloca os dois gatilhos
+        # pela mesma distância que o preço se moveu, nunca recalcula a
+        # distância do zero — preserva exatamente o risco em USDT que o
+        # RiskManager já usou pra dimensionar `decision.position_size`. A
+        # fórmula é idêntica para long e short (sem `if is_long`): sendo
+        # translação pura, é estruturalmente incapaz de inverter a direção
+        # (a classe de bug mais recorrente já vista neste projeto).
+        #
+        # CRÍTICO: `decision.stop_price`/`signal.take_profit` NUNCA são
+        # sobrescritos aqui — o valor pré-ordem vive só nas variáveis locais
+        # abaixo. Mutar os originais faria a reancoragem PÓS-fill logo
+        # depois (`price_drift = fill_price - signal.entry_price`) reler um
+        # valor já deslocado e somar o drift de novo em cima — duplicando o
+        # deslocamento em todo trade, silenciosamente.
+        #
+        # Falha na releitura (rede, preço inválido) cai no comportamento de
+        # sempre — nunca aborta a entrada por causa disso (um blip
+        # transitório de rede não pode bloquear uma entrada que hoje seria
+        # tentada normalmente). SEM teto de "preço andou demais" nesta
+        # versão: só audita o desvio (`pre_order_drift` no order_executed)
+        # — decidir um limiar de abort é mudança de RISCO separada, com
+        # número explícito do Lucas, não decisão unilateral daqui.
+        pre_order_drift = 0.0
+        entry_stop_price = decision.stop_price
+        entry_take_profit = signal.take_profit
+        live_price = None
+        try:
+            ticker = self.client.fetch_ticker(signal.symbol)
+            candidate = ticker.get("last")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Sem releitura de preço ao vivo pré-entrada em "
+                        "%s: %s — entrando com o preço do sinal (candle "
+                        "fechado), comportamento anterior ao fix",
+                        signal.symbol, exc)
+            audit("pre_order_price_reread_failed", symbol=signal.symbol,
+                  error=str(exc))
+        else:
+            if (candidate is not None and math.isfinite(candidate)
+                    and candidate > 0):
+                live_price = float(candidate)
+            else:
+                log.warning("Preço ao vivo inválido pré-entrada em %s "
+                            "(%r) — entrando com o preço do sinal",
+                            signal.symbol, candidate)
+                audit("pre_order_price_reread_failed", symbol=signal.symbol,
+                      error=f"last inválido: {candidate!r}")
+        if live_price is not None:
+            pre_order_drift = live_price - signal.entry_price
+            entry_stop_price = decision.stop_price + pre_order_drift
+            entry_take_profit = (signal.take_profit + pre_order_drift
+                                  if signal.take_profit else None)
+
+        # ACHADO AO VIVO (sondagem da Fase 1a, 09/2026 — ver documentação
+        # oficial da Bitget, api-doc/uta/trade/Place-Order): em SPOT, ordem
+        # MARKET com side="buy" espera "qty" em moeda de COTAÇÃO (USDT), não
+        # em moeda base — ao contrário de venda (market/limit) e compra
+        # limit, que são em base. `decision.position_size` é sempre uma
+        # quantidade em BASE (mesma fórmula de sizing por risco que perp
+        # usa) — sem esta conversão, uma entrada spot de "0.001 BTC" seria
+        # enviada como "gaste 0.001 USDT", ordens de grandeza menor que o
+        # pretendido (o mesmo bug que a sondagem encontrou e corrigiu:
+        # 45110 "less than the minimum amount 1 USDT", persistente até esta
+        # conversão existir). Só se aplica a side="buy" — spot nunca vende
+        # na ENTRADA (short é vetado em risk_manager.py). Usa
+        # `signal.entry_price` (não um preço ao vivo) porque é a MESMA base
+        # que o RiskManager usou pra calcular `size` — reconstrói o
+        # nocional pretendido, não um valor que descola do sizing por risco.
+        entry_amount = size
+        if self.market_type == "spot" and side == "buy":
+            entry_amount = size * signal.entry_price
+
         entry_params: dict = {}
-        if self.market_type != "spot":
-            entry_params["stopLoss"] = {"triggerPrice": decision.stop_price}
-            if signal.take_profit:
-                entry_params["takeProfit"] = {"triggerPrice": signal.take_profit}
-        entry = self.client.create_order(signal.symbol, side, size,
+        entry_params["stopLoss"] = {"triggerPrice": entry_stop_price}
+        if entry_take_profit is not None:
+            entry_params["takeProfit"] = {"triggerPrice": entry_take_profit}
+        entry = self.client.create_order(signal.symbol, side, entry_amount,
                                          order_type="market", price=entry_price,
                                          params=entry_params or None)
         # Preço médio de fill: alguns caminhos do ccxt não devolvem
@@ -293,7 +384,7 @@ class Executor:
         # então corrigimos por modificação. Falhar aqui NÃO é motivo para fechar
         # a posição: ela está protegida, só com os gatilhos deslocados pelo
         # drift. Audita e segue — fechar seria pior que o problema.
-        if self.market_type != "spot" and price_drift:
+        if price_drift:
             for rotulo, mover, alvo in (
                 ("stop", self.client.move_stop_loss, stop_price),
                 ("take_profit", self.client.move_take_profit, take_profit),
@@ -350,6 +441,15 @@ class Executor:
             # fica mais recente que "agora").
             opened_ts=entry.get("timestamp") or int(time.time() * 1000))
 
+        # pre_order_drift_r: desvio pré-ordem normalizado pela distância de
+        # risco do próprio trade (0 = sem desvio, 1 = desvio do tamanho
+        # inteiro do stop) — telemetria pra medir o fenômeno de 03/09 antes
+        # de qualquer decisão futura de limiar (regra do projeto: nunca
+        # fixa parâmetro de risco sem número medido primeiro).
+        _stop_distance_for_r = abs(signal.entry_price - decision.stop_price)
+        pre_order_drift_r = (pre_order_drift / _stop_distance_for_r
+                              if _stop_distance_for_r else None)
+
         audit("order_executed", symbol=signal.symbol, side=side, size=size,
               protect_size=protect_size,
               entry_price=fill_price,
@@ -368,6 +468,13 @@ class Executor:
               # rodar sem âncora temporal — fetch_last_close_fill recusaria
               # responder por segurança, mas não precisa.
               opened_ts=entry.get("timestamp") or int(time.time() * 1000),
+              # pre_order_drift/_r (03/09/2026): quanto o preço ao vivo já
+              # tinha andado, no momento de montar a ordem, em relação ao
+              # signal.entry_price (candle fechado) — sempre 0.0/None em
+              # spot (a releitura só roda em perp) ou quando a releitura do
+              # ticker falhou/veio inválida.
+              pre_order_drift=pre_order_drift,
+              pre_order_drift_r=pre_order_drift_r,
               testnet=self.client.is_testnet)
         log.info("Ordem executada %s %s (testnet=%s)", side, signal.symbol, self.client.is_testnet)
         # `stop`/`tp` da era Bybit eram ordens separadas; na Bitget a proteção

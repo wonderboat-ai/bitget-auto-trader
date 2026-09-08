@@ -52,8 +52,8 @@ PRODUCT_TYPE = "USDT-FUTURES"
 # e abrir em isolado para fechar em cross é receita de rejeição.
 MARGIN_MODE = "isolated"
 
-# Mantida só para compatibilidade de import com o caminho spot, que não é
-# alcançável em perp (`engine.py:276-277` retorna antes). Ver os stubs no fim.
+# Poeira: holding spot abaixo deste valor em USDT é ignorado por
+# `fetch_spot_holdings` (ver mais abaixo) — mesmo limiar herdado da era Bybit.
 SPOT_DUST_USDT = 10.0
 
 # "Order does not exist" — a Bitget levanta isto ao cancelar quando não há nada
@@ -80,11 +80,12 @@ def _positive_float(value: Any) -> float | None:
 
 class BitgetClient:
     def __init__(self, creds: ExchangeCredentials, default_type: str = "swap") -> None:
-        if default_type != "swap":
+        if default_type not in ("swap", "spot"):
             raise ValueError(
-                f"BitgetClient só suporta perpétuos ('swap'), recebido {default_type!r}. "
-                "O caminho spot não foi portado — ver os stubs no fim deste arquivo."
+                f"BitgetClient só suporta 'swap' (perpétuo) ou 'spot', recebido "
+                f"{default_type!r}."
             )
+        self.default_type = default_type
         self.exchange = ccxt.bitget({
             "apiKey": creds.api_key,
             "secret": creds.api_secret,
@@ -131,8 +132,7 @@ class BitgetClient:
 
     @property
     def is_spot(self) -> bool:
-        """Sempre False — ver o guard de `default_type` no __init__."""
-        return False
+        return self.default_type == "spot"
 
     def _with_retry(self, fn: Any, *args: Any, retries: int = 3,
                     backoff: float = 1.0, **kwargs: Any) -> Any:
@@ -763,17 +763,72 @@ class BitgetClient:
                       leverage=leverage, error=str(exc))
                 raise
 
-    # ----------------------- Caminho SPOT: não portado -----------------------
-    # `market.type: "spot"` não foi portado para a Bitget. Todos os call sites
-    # destes dois métodos estão atrás de um guard de market_type
-    # (`engine.py:276-277`, `executor.py:57`), então são inalcançáveis em perp.
-    # São stubs que LEVANTAM em vez de devolver vazio: um `[]`/`0.0` silencioso
-    # aqui seria lido como "nenhuma posição" / "sem saldo" e levaria a decisões
-    # erradas — falhar alto é a única opção honesta.
-    def fetch_spot_holdings(self, symbols: list[str]) -> list[dict[str, Any]]:
-        raise NotImplementedError(
-            "caminho spot não portado para a Bitget — use market.type: perp")
+    # ----------------------- Conta (leitura) — SPOT -----------------------
+    # Implementado de verdade em 09/2026 (era stub NotImplementedError —
+    # decisão #E original nunca portou spot pra Bitget). Não existe endpoint
+    # "saldo spot" separado sob UTA: `fetch_balance()` do ccxt, com
+    # `uta=True`, sempre cai no MESMO endpoint que `fetch_balance_usdt` já
+    # usa (`privateUtaGetV3AccountAssets`) — confirmado lendo o ccxt
+    # vendorizado nesta sessão. Os dois métodos abaixo reusam essa mesma
+    # chamada em vez de inventar uma rota que não existe.
+    def _fetch_uta_assets(self) -> list[dict[str, Any]]:
+        resp = self._with_retry(self.exchange.privateUtaGetV3AccountAssets, {})
+        return ((resp or {}).get("data") or {}).get("assets") or []
 
     def fetch_free_base(self, symbol: str) -> float:
-        raise NotImplementedError(
-            "caminho spot não portado para a Bitget — use market.type: perp")
+        """Saldo LIVRE (não travado numa ordem tpsl) da moeda-base do par —
+        usado pelo executor pra saber quanto pode vender/mover AGORA."""
+        base = symbol.split("/")[0]
+        for a in self._fetch_uta_assets():
+            if a.get("coin") == base:
+                return _positive_float(a.get("available")) or 0.0
+        return 0.0
+
+    def fetch_spot_holdings(self, symbols: list[str]) -> list[dict[str, Any]]:
+        """Holdings spot no MESMO shape de `fetch_open_positions()` (side,
+        contracts, notional, ...) — `engine.py:_portfolio_state` depende
+        disso pra não precisar de dois caminhos de leitura.
+
+        Usa `balance` (total, não `available`): representa a posição
+        INTEIRA, incluindo o que está travado na ordem tpsl — equivalente a
+        `contracts` em perp, que também conta a posição inteira
+        independente de estar protegida.
+
+        Mesmo fail-safe de `fetch_open_positions`: uma falha ao ler o PREÇO
+        (pra calcular notional) nunca remove o símbolo da lista — degrada
+        notional pra 0.0 e audita, porque "não consegui precificar" não é
+        "não tenho a posição" (subestimar exposição faria o risco aprovar
+        uma entrada nova que deveria vetar)."""
+        assets = self._fetch_uta_assets()
+        out: list[dict[str, Any]] = []
+        for symbol in symbols:
+            base = symbol.split("/")[0]
+            qty = 0.0
+            for a in assets:
+                if a.get("coin") == base:
+                    qty = _positive_float(a.get("balance")) or 0.0
+                    break
+            if qty <= 0:
+                continue
+            price = None
+            try:
+                price = _positive_float(self.fetch_ticker(symbol).get("last"))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Sem preço para calcular notional de %s: %s", symbol, exc)
+            if price is None:
+                notional = 0.0
+                audit("position_notional_unresolved", symbol=symbol, contracts=qty)
+            else:
+                notional = qty * price
+                if notional < SPOT_DUST_USDT:
+                    continue
+            out.append({
+                "symbol": symbol,
+                "side": "long",
+                "contracts": qty,
+                "entryPrice": None,
+                "unrealizedPnl": 0.0,
+                "leverage": 1,
+                "notional": notional,
+            })
+        return out

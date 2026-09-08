@@ -1,5 +1,684 @@
 # CLAUDE.md — Bitget Auto Trader (CLONE de 2026-08-20 — MOTOR OPERACIONAL, 5 SÍMBOLOS, 3 BUGS REAIS CORRIGIDOS AO VIVO, 1 PENDENTE)
 
+> ## ✅ SESSÃO 08/09/2026 — motores paralelos: Paradex descartado, sondagem de spot+sub-conta contra a API real, motor SPOT novo implementado e verificado (motor perp nunca tocado)
+>
+> Pedido do Lucas: rodar motores de estratégia diferentes em paralelo, sem
+> alterar o motor perp que já opera com dinheiro real 24/7 — incluindo um
+> motor SPOT (nunca portado da Bybit pra Bitget) — e estudar migração pra
+> Paradex. Sessão inteira dividida em sondagem (dinheiro real mínimo,
+> sempre com confirmação humana no terminal, nunca executada por mim) e
+> implementação (código, testado antes de qualquer real).
+>
+> ### Paradex — descartado por ora, não permanentemente
+>
+> Pesquisa via WebSearch/WebFetch (não confundir com a "Paradex" que a
+> Coinbase comprou em 2018 — é outra empresa, ligada à Paradigm/StarkWare,
+> appchain Starknet, mainnet desde fev/2024). Regulatoriamente é **melhor**
+> que a Bitget pra residente BR (sem entidade no Brasil, sem KYC — o Brasil
+> nem consta na lista de restrições) e tecnicamente sólida (ccxt desde
+> ago/2024, SDK oficial `paradex-py`, testnet real — a Bitget nem tem isso).
+> Mas **não recomendado agora**: mínimo de ordem de US$500 em BTC/ETH/SOL
+> (incompatível com sizing por risco na escala de capital atual) e sem
+> bracket atômico (SL+TP são 2 ordens vinculadas, não uma `tpsl` só — volta
+> a classe de bug "posição sem proteção entre chamadas" que este projeto já
+> matou na Bitget). 3 incidentes públicos em 12 meses, incluindo rollback de
+> chain (jan/2026). Revisitar se a equity crescer o bastante pra tornar
+> US$500/ordem compatível com risco pequeno por trade.
+>
+> ### Fase 1a — bracket nativo em SPOT: CONFIRMADO funciona, igual perp
+>
+> O guard em `Engine.__init__` afirmava "a Bitget nem aceita stop/
+> take-profit em spot pela API" — suposição herdada da Bybit (onde nunca
+> existiu OCO em spot), **nunca medida contra a Bitget**. `probe_bitget_spot.py`
+> (novo, mesmo padrão de `probe_bitget.py`) comprou ~3 USDT de BTC/USDT reais
+> com `stopLoss`/`takeProfit` anexados na própria ordem — bracket confirmado
+> por releitura (`fetch_open_orders` com `stop=True`), não só pela resposta
+> do POST. **Isso decide o desenho inteiro do motor spot**: em vez de
+> reconstruir o mecanismo de "TP por software" da era Bybit, a máquina que já
+> serve o motor PERP real pode ser generalizada — `fetch_position_tpsl`/
+> `move_stop_loss`/`move_take_profit`/`cancel_order`/`cancel_all` já são
+> 100% agnósticos de mercado no `bitget_client.py` (confirmado lendo o
+> código, nenhum tem `category`/`productType` hardcoded).
+>
+> Duas iterações reais até a sonda funcionar, ambas com achado próprio:
+> (1) a primeira tentativa de compra foi rejeitada (`45110 "less than the
+> minimum amount 1 USDT"`) mesmo com margem de sobra — não era problema de
+> margem, era **unidade errada**: confirmado na documentação oficial da
+> Bitget (`api-doc/uta/trade/Place-Order`), ordem MARKET BUY em spot espera
+> a quantidade em moeda de COTAÇÃO (USDT), não em base (BTC) — ao contrário
+> de venda e de compra LIMIT, que são em base. (2) corrigido enviando o
+> custo em USDT diretamente.
+>
+> ### Fase 1b — sub-conta isola capital de verdade
+>
+> Achado que eleva a prioridade desta sondagem: `fetch_balance_usdt()` já lê
+> a equity UNIFICADA da conta — a mesma que o kill switch de drawdown e o
+> `RiskManager` do motor perp usam. Um motor novo na conta principal faria
+> a equity dele contar pra essa mesma leitura.
+>
+> `probe_bitget_subaccounts.py` (novo): introspecção real do ccxt (`dir(ex)`,
+> zero chamada de rede) achou os métodos v3/UTA reais em vez de supor nomes.
+> Confirmado ao vivo, iterativamente (cada payload rejeitado pela Bitget
+> revelou o próximo campo faltando — `username`, depois `accountMode`,
+> depois `permissions`, depois `type`, depois `note` — nenhum confirmado
+> antes de tentar, cada erro real corrigiu o palpite anterior): sub-conta
+> criada (`subUid: 9416297860`, criada manualmente pelo Lucas na UI depois
+> de 4 rodadas de erro na API crua), API key própria funcionando
+> (`BITGET_SPOT_API_*` no `.env`).
+>
+> **Achado que mudou o plano no meio**: a sub-conta nasceu em modo
+> **Clássico**, não UTA (mesmo com a master sendo UTA — comportamento
+> documentado como normal pela própria Bitget: sub-contas novas sempre
+> nascem Clássicas). A API Clássica bloqueia bracket em spot (confirmado no
+> código do ccxt: `create_order_request` levanta `InvalidOrder` pra
+> `marketType=='spot'` com stop/tp — só em swap). Decisão do Lucas (upgrade
+> pra UTA, não manter Clássica + reconstruir TP-por-software): irreversível,
+> mas sub-conta de teste vazia, sem histórico a perder. Upgrade via
+> `probe_bitget_subaccount_upgrade.py` (endpoint `v2/spot/account/upgrade`,
+> autenticado com a credencial da PRÓPRIA sub-conta, não da master — feito
+> manualmente pelo Lucas na UI). Segundo achado no upgrade: a API key
+> criada antes do upgrade não tinha o escopo "UTA manage" — precisou ser
+> ajustada na UI (erro `40014`) antes de `AccountSettings`/`AccountAssets`
+> responderem. Confirmado depois: `accountMode: "unified"`, saldo lido com
+> sucesso. Transferência real (master→sub) confirmou equity **separada**:
+> master e sub-conta leem `usdtEquity` independentes — isolamento provado,
+> não suposto.
+>
+> **Achado que descarta uma preocupação**: hold mode (hedge/one-way) é
+> conceito exclusivo de derivativos (USDT-FUTURES) — não existe em spot. A
+> sub-conta nascer em `hedge_mode` não bloqueia nada pra um motor
+> puramente spot (só importaria se essa sub-conta um dia também operasse
+> perp).
+>
+> Sub-conta órfã (`3094723081`, "probe-sondagem", criada pela 1ª tentativa
+> via API antes do Lucas optar por criar manualmente) — sem key nem saldo,
+> exclusão deixada com o Lucas (sem endpoint de exclusão confirmado na
+> sondagem).
+>
+> ### Fase 2 — plumbing de multi-instância (aditivo, motor perp intocado)
+>
+> `config/settings.py`: `get_bitget_credentials(key_prefix=...)` e
+> `RISK_CONFIG_PATH` resolvível por env var — default preserva 100% do
+> comportamento atual. `src/engine.py`: `Engine.__init__` ganha
+> `risk_config_path`/`credentials_key_prefix`, ambos opcionais. `main.py`/
+> `supervisor.py`: `--config`/`--credentials-prefix` novos. `src/supervision/
+> control_state.py` (novo): fecha um buraco de isolamento que uma sessão
+> anterior já tinha catalogado como o mais crítico pra rodar dois motores —
+> `state/control.json` (canal MCP→engine de halt/reset) era hardcoded, sem
+> override, ao contrário de `AUDIT_PATH`/`KILL_SWITCH_STATE_PATH`/
+> `COOLDOWN_STATE_PATH`/`PROTECTION_STATE_PATH` (que já tinham). Isolamento
+> de estado via env vars setadas no SHELL antes de invocar o Python — não
+> via flag de CLI em runtime (achado: `main.py` importa `Engine` antes do
+> `argparse` rodar, e os módulos de estado resolvem seu caminho na hora do
+> IMPORT — uma flag processada dentro de `main()` chegaria tarde demais).
+>
+> **Gate verificado ao vivo**: rodei uma segunda instância (`--once`,
+> dry-run, YAML alternativo) enquanto o motor perp real seguia rodando —
+> ela reconciliou posições reais normalmente, e os três arquivos de estado
+> do motor perp (`kill_switch_state.json`/`cooldown_state.json`/
+> `spot_protections.json`) ficaram com mtime IDÊNTICO antes/depois.
+>
+> ### Fase 3 — motor spot implementado (Caminho A: reaproveita a máquina do perp)
+>
+> `src/engine.py`: guard de `Engine.__init__` que recusava `market.type:
+> spot` REMOVIDO (premissa refutada pela Fase 1a). **Deletadas ~700 linhas**
+> da família spot antiga (`_check_spot_exits`, `_handle_spot_position_closed`,
+> `_execute_spot_exit`, `_execute_spot_take_profit`, `_execute_spot_signal_exit`,
+> a versão spot de `_update_trailing_stop`) — investigação encontrou que
+> essa família não estava só bloqueada, estava estruturalmente quebrada:
+> chamava `self.client.set_stop_loss(...)` (4 pontos) e
+> `self.client.fetch_open_stop_orders(...)` (1 ponto), dois métodos
+> REMOVIDOS de `bitget_client.py` no port pra Bitget (só existem no
+> `bybit_client.py` antigo) — teria explodido com `AttributeError` na
+> primeira tentativa real de mover/re-armar um stop em spot.
+>
+> `_check_perp_exits`/`_handle_perp_position_closed`/`_update_perp_trailing_stop`
+> (nomes mantidos, apesar de servirem os dois mercados agora — deliberado,
+> minimiza o diff num arquivo que move dinheiro real todo dia) generalizados
+> **sem mudança de lógica interna**: o conceito de `side` já degradava pra
+> `"long"` quando ausente (exatamente o valor de toda proteção spot, que
+> nunca tem short), e `fetch_last_close_fill` já derivava o lado de
+> fechamento certo a partir disso. Só a leitura de posições em `run_once()`
+> e `_portfolio_state()` precisou bifurcar entre `fetch_open_positions()`
+> (perp) e `fetch_spot_holdings()` (spot, novo).
+>
+> `bitget_client.py`: `fetch_spot_holdings`/`fetch_free_base` implementados
+> de verdade (eram stubs `NotImplementedError`) — mesmo endpoint que
+> `fetch_balance_usdt` já usa (`privateUtaGetV3AccountAssets`, não existe
+> "saldo spot" separado sob UTA), mesmo shape de retorno de
+> `fetch_open_positions`, mesmo fail-safe (falha de preço nunca remove o
+> símbolo, degrada notional pra 0.0 e audita).
+>
+> `executor.py`, dois achados reais corrigidos durante a implementação (fora
+> do plano original, achados só ao tentar rodar de verdade):
+> 1. **Unidade errada na entrada spot**: `decision.position_size` é sempre
+>    BASE (BTC); MARKET BUY em spot precisa de CUSTO (USDT) — sem converter
+>    (`size * signal.entry_price`), toda entrada spot seria enviada como
+>    "gaste 0,0001 USDT" (o mesmo bug já achado e corrigido na sondagem).
+> 2. `Engine.__init__` nunca repassava `default_type` pro `BitgetClient` —
+>    mesmo com o guard solto, o client sempre nasceria em modo perp.
+> Removidos os guards `if self.market_type != "spot"` que impediam spot de
+> ganhar bracket na entrada e reancoragem de drift (pré-ordem e pós-fill) —
+> spot ganha a mesma proteção contra preço que andou entre sinal e fill que
+> perp já tinha.
+>
+> `config/risk_config_spot.yaml` (novo): `market.type: spot`, símbolos
+> decididos pelo Lucas (BTC/ETH/SOL/BNB — XRP fora, mesma ressalva de
+> precisão/mínimo já documentada no YAML do perp), demais parâmetros
+> herdados do perp como ponto de partida.
+>
+> **Testes**: suíte cresceu pra **292/292 `test_smoke.py` + 20/20
+> `test_ciclo.py` = 312/312** — 2 testes antigos corrigidos (premissas
+> obsoletas: "spot é no-op em `_check_perp_exits`", "releitura pré-ordem
+> nunca roda em spot") + 12 novos (implementações de `bitget_client.py`
+> nunca testadas antes, boot REAL do `Engine()` com `market.type: spot` no
+> YAML — não só override manual pós-construção como os testes antigos
+> faziam —, `_portfolio_state` reaproveitando `positions` também em spot).
+> Toda a suíte rodada numa cópia isolada (motor perp real nunca parado).
+>
+> **Verificação final, dry-run contra a sub-conta real**: `python main.py
+> --once --config config/risk_config_spot.yaml --credentials-prefix
+> BITGET_SPOT_API` — conectou, leu saldo real, avaliou os 4 símbolos,
+> aprovou BTC/ETH/SOL com sizing correto pro capital pequeno da sub-conta
+> (~3 USDT) e vetou BNB por exposição — exatamente o comportamento
+> esperado do `RiskManager`. Confirmado por mtime que os arquivos de estado
+> do motor perp real não mudaram durante o teste.
+>
+> **Pendências, nenhuma bloqueante**: ir a mercado de verdade com o motor
+> spot (`--once --live` mínimo, depois `supervisor.py --live` contínuo) é
+> decisão do Lucas, sempre; a taxa taker de spot (`taker_fee_pct` no YAML
+> novo) foi herdada do perp (0,06%) sem remedir especificamente pra spot.
+> Motor perp nunca foi parado nem alterado em comportamento durante toda a
+> sessão — só o próximo boot dele (quando o Lucas decidir) carrega qualquer
+> mudança de código, e nenhuma delas afeta `config/risk_config.yaml` (o
+> arquivo do processo perp).
+
+> ## ✅ SESSÃO 03/09/2026 — reancoragem PRÉ-ordem contra preço ao vivo (achado ao vivo: BTC/XRP ~50min travados num rally), revisão adversarial ANTES do código, motor parado pra deploy
+>
+> **Achado ao vivo**: às 15:01-16:00 UTC, BTC e XRP (perp, perfil `swing`,
+> candle de 4h) ficaram **quase 50 minutos seguidos** rejeitados pela Bitget
+> a cada ciclo (~60s) tentando abrir posição nova, durante um rally rápido
+> (BTC 78k→81k+). Códigos `25650`/`25652` ("take-profit/stop-loss price must
+> be greater/lower than current price", específico da Bitget pra LONG) e
+> `40725` ("service return an error", genérico — apareceu no lado SHORT do
+> XRP, sem validação específica da Bitget pra esse caso). **Causa raiz**:
+> `stop_price`/`take_profit` são calculados em cima de `signal.entry_price`
+> (o close do último candle FECHADO — `market_data.build_snapshot`), fixo
+> até o candle de 4h virar; se o preço ao vivo anda o bastante nesse
+> intervalo, o gatilho anexado à ordem de entrada já nasce do lado errado do
+> preço real e a Bitget rejeita a `tpsl` inteira, ANTES de qualquer fill — a
+> reancoragem pós-fill que já existe (`price_drift`, bug #26/20-07) nunca
+> chega a rodar nesse caso, porque ela só corrige DEPOIS que a ordem foi
+> aceita. Sem risco financeiro (nenhuma ordem chega a existir), mas custo
+> real de oportunidade — o motor ficou de fora do movimento inteiro em
+> BTC/XRP enquanto SOL/BNB (sem esse problema) renderam normal.
+>
+> **Antes de escrever qualquer linha, revisão adversarial completa via
+> Workflow (7 agentes: 3 lendo em paralelo — lições do CLAUDE.md, fluxo real
+> do código, padrões de teste existentes — depois 1 desenhando o fix e 3
+> revisores independentes)**, a pedido explícito do Lucas ("antes de
+> corrigir, analise essa correção com base nas últimas updates de código pra
+> não fazermos algo errado que já foi listado no CLAUDE.md"). **Veredito
+> unânime dos 3 revisores: PROSSEGUIR COM AJUSTES** (nenhum disse não
+> prosseguir). **Achado mais importante da revisão — uma landmine que
+> nenhuma lição documentada cobria diretamente**: `decision.stop_price` é
+> lido DUAS vezes no `executor.py` (na montagem da entrada e, mais abaixo,
+> na reancoragem pós-fill via `price_drift`) — se a correção escrevesse o
+> valor pré-ordem de volta em `decision.stop_price`/`signal.take_profit`
+> (mutação in-place, a forma mais óbvia de implementar), a reancoragem
+> pós-fill releria o valor JÁ deslocado e somaria o drift de novo em cima —
+> **duplicando o deslocamento em todo trade, silenciosamente**. Achada e
+> neutralizada só pelo desenho revisado ANTES de qualquer código real
+> existir, não em produção.
+>
+> **Implementado exatamente como revisado**: `Executor.execute()` (perp
+> apenas — o ramo `spot` deste clone é inalcançável em produção) lê o preço
+> ao vivo via `BitgetClient.fetch_ticker` (já existia, só nunca tinha sido
+> usado do lado de ENTRADA — só em saída/monitores) e desloca
+> `stop_price`/`take_profit` por TRANSLAÇÃO (`+drift` nos dois gatilhos,
+> fórmula idêntica pra LONG e SHORT, sem `if is_long` — estruturalmente
+> incapaz de inverter direção, a classe de bug mais recorrente já vista
+> neste projeto) — preserva exatamente o risco em USDT que o `RiskManager`
+> já usou pra dimensionar `position_size`, nunca recalcula a distância do
+> zero. **`decision.stop_price`/`signal.take_profit` nunca são mutados** — o
+> valor pré-ordem vive só em variáveis locais (`entry_stop_price`/
+> `entry_take_profit`). Falha na releitura (rede, ou `last` inválido —
+> `0`/NaN, mesma classe de bug "0 tratado como confirmado" já corrigida
+> 2-3x neste projeto) cai no comportamento de sempre: nunca aborta a
+> entrada, só audita (`pre_order_price_reread_failed`). **Sem teto de
+> "preço andou demais" nesta rodada** — decisão explícita, seguindo a regra
+> do projeto de nunca fixar parâmetro de risco novo sem número medido; em
+> vez disso, todo `order_executed` agora audita `pre_order_drift`/
+> `pre_order_drift_r` (desvio normalizado pela distância de risco), pra dar
+> ao projeto dado real de quão longe o preço costuma andar antes de
+> qualquer decisão futura de limiar. **Isto é conserto de confiabilidade de
+> execução, NÃO uma melhoria de resultado esperado** — a lente de
+> "filosofia/estratégia" da revisão notou que o efeito concentra
+> justamente no regime de maior velocidade de preço, numa família
+> (EMA20/50+RSI) já sem edge comprovado (Fase 1a, 30/08) — mesma ressalva
+> que toda "melhoria de gestão" já carrega neste projeto.
+>
+> Seção 36 nova em `tests/test_smoke.py` (19 checks: deslocamento LONG e
+> SHORT, preservação da distância de risco, o teste que trava a landmine
+> da mutação, telemetria `pre_order_drift`/`_r`, fallback em falha de rede,
+> fallback em `last` inválido — zero e NaN —, independência entre a
+> reancoragem pré-ordem e a pós-fill (drift não se soma nem se cancela),
+> ausência de chamada em spot, guard de `take_profit=None` com trailing).
+> **Suíte completa: 277/277 `test_smoke.py` + 20/20 `test_ciclo.py` =
+> 297/297 verde**, motor parado (`engine_stop`/manual, 17:42:53 UTC, via
+> `CTRL_C_EVENT` real — nunca `taskkill`), estado real (`logs/audit.jsonl`,
+> `state/*.json` — 3 posições reais abertas: BNB/SOL/ETH) verificado
+> intacto antes e depois. `main.py --once` (dry-run) validado limpo com o
+> código novo antes de entregar o comando de restart ao Lucas — **motor
+> NÃO religado por mim**, restart continua sendo sempre ato dele.
+>
+> ## ✅ SESSÃO 31/08/2026 (continuação) — Fase 2c (disjuntor de portfólio) investigada e NÃO promovida
+>
+> Última pesquisa do plano de 30/08 (`research/PLANO-2026-08-30-melhorias-edge.md`)
+> nesta sessão. Candidato principal fixado a priori: **N=3 símbolos distintos
+> com stop de PREJUÍZO real / janela=30min / pausa=1440min (24h)**, pausando
+> só ENTRADAS NOVAS no portfólio inteiro (nunca fecha posição aberta) — N=3/
+> 30min é o placeholder da Fase 1b (83,2%/p=0,0015 contra a trilha real),
+> pausa=1440min por analogia ao nível máximo do cooldown por símbolo (sem
+> precedente medido próprio). Mecanismo novo em `research/harness_portfolio.py`
+> (`circuit_breaker_n`/`_window_min`/`_pause_min`), 41/41 testes sintéticos
+> verdes. Medido: 4.693 trades (-6,5% vs baseline), delta R/trade **+0,0021
+> (nulo)**, bootstrap do percentil-5 diário **89,7% positivo — cruza zero**,
+> abaixo do limiar de 90% que o resto da Fase 2/3 desta sessão usou.
+>
+> **Painel adversarial (6 lentes + 3 juízes) unânime: NÃO PROMOVER, confiança
+> ALTA nos 3** — ver `research/RELATORIO-2026-08-31-fase2c-disjuntor.md`.
+> Quatro problemas independentes convergindo: **(1)** significância continua
+> fronteiriça sob 4 métodos de bootstrap (i.i.d. + blocos de 5/10/20 dias,
+> checado especificamente por autocorrelação serial — desprezível, não é isso
+> que mascara o resultado); p bicaudal ~0,19-0,21, estatisticamente
+> indistinguível de um controle trivial que 2a/2b já rejeitaram pelo mesmo
+> limiar de 90%. **(2)** mecanismo é estatisticamente CEGO: mediana de R dos
+> trades bloqueados (+0,0101) é igual à mediana geral do baseline (+0,0099) —
+> não discrimina trade ruim de normal, só um efeito de média marginal e não
+> corrigido. **(3)** fragilidade extrema ao parâmetro N: N=3 é o ponto mais
+> FRACO da vizinhança testada — N=2 dá 99,6% positivo (IC90% não cruza zero),
+> N=4 vira ruído puro (64%) — não é platô estável, é tendência monotônica; e
+> `janela` está INERTE no range testado (1-239min dão resultado byte-idêntico
+> — mesma quantização de candle de 4h já achada/corrigida pra `pause_min`,
+> agora achada de NOVO, independentemente, pra `window_min`: "janela=30min"
+> tomado ao pé da letra é rótulo enganoso, o harness só distingue múltiplos
+> de 240min). **(4) achado mais decisivo, citado pelos 3 juízes**:
+> redundância estrutural — 100% dos 85 disparos ocorrem com o cooldown por
+> símbolo JÁ ativo pros símbolos causadores (geometricamente garantido:
+> janela 30min < candle 4h + `cooldown_trigger=1`), e sob kill switch REAL
+> (como estaria em produção — nesta pesquisa ele foi neutralizado de
+> propósito, igual ao resto da Fase 2), **98,8% dos disparos nunca teriam
+> chance de agir** (o kill switch já teria congelado tudo antes, dado que a
+> família não tem edge e bate 15% de drawdown total cedo — Fase 1a); no único
+> caso testável de ação independente, o disjuntor teve resultado PIOR
+> (atrasou o freeze 3 dias, terminou com retorno e maxDD maiores) que não
+> tê-lo.
+>
+> **Achado real e não descartável, registrado pros 3 juízes**: os dias de
+> drawdown que o disjuntor evita (5 de 7 com dd_diário≥3% no baseline, via 4
+> episódios distintos) realmente coincidem com ele estar ativo — desproporção
+> 11× entre redução de trades (-6,5%) e redução de dias ruins (-71,4%), não é
+> coincidência. Mas a magnitude é pequena (maxDD total cai só -2,73pp
+> relativo) e o mecanismo não toca a causa dominante do -85% de drawdown do
+> estudo inteiro (2026-08-19, sangramento estrutural sem edge, não um evento
+> pontual de correlação entre símbolos). **Caminho registrado se retomado no
+> futuro**: testar N=2 formalmente contra um controle trivial de "reduzir
+> exposição a maior parte do tempo" (não feito — N=2 veta 18% do volume,
+> mesma suspeita já vista em 2a/2b de corte de exposição disfarçado); e
+> desenhar o mecanismo pra ser complementar ao kill switch (ex.: atuar abaixo
+> do limiar dele), não redundante com ele.
+>
+> **Nenhuma mudança em produção** — `config/risk_config.yaml`/`src/engine.py`/
+> `src/risk/risk_manager.py` intocados. Com isto, a Fase 2 do plano de 30/08
+> está **encerrada**: 2a (teto de posições concorrentes) e 2c (disjuntor) não
+> promovidos; 2b (sizing decrescente) indistinguível de corte trivial;
+> `max_aggregate_risk_pct=1,5%` já aplicado em produção via análise paralela
+> (ver bloco de sessão logo abaixo). Nada commitado — decisão do Lucas de
+> deixar pra depois, como no resto desta sessão.
+>
+> ## ✅ SESSÃO 31/08/2026 (continuação) — `max_aggregate_risk_pct` aplicado em produção (1,5%), Fase 3b investigada e NÃO promovida
+>
+> **`max_aggregate_risk_pct` baixado de 2,0% para 1,5% em produção**, decisão
+> explícita do Lucas com o número específico, depois de ver o quadro
+> completo da Fase 2 (sessão anterior, mesmo dia). `config/risk_config.yaml`
+> ganhou o racional completo no comentário (histórico da medição, robustez,
+> a ressalva de que isto NÃO é edge). Motor parado, suíte real do projeto
+> rodada — **278/278 verde** (258 `test_smoke.py` + 20 `test_ciclo.py`) — e
+> trilha/estado real confirmados intactos depois. **Motor NÃO religado por
+> mim** — comando exato entregue ao Lucas, restart continua sendo sempre ato
+> dele.
+>
+> **Fase 3b (ordem limit de entrada) investigada a fundo — painel adversarial
+> disse NÃO PROMOVER, 2 de 3 juízes, confiança alta.** Simulação contra dado
+> real de 1 MINUTO (90 dias, 5 símbolos, `research/pesquisa_3b_ordem_limit.py`)
+> mediu economia real de custo de entrada em todas as 12 combinações de
+> offset×timeout testadas (−0,0065pp a −0,0262pp por entrada) — mas o painel
+> (6 lentes + 3 juízes) achou 5 problemas que juntos derrubam a apresentação
+> como estava: **(1)** o offset mais forte (0,02%) está na mesma ordem de
+> grandeza do spread bid-ask estimado — a maioria dos "fills maker" nesse
+> offset provavelmente cruzaria o spread e viraria TAKER na prática, não
+> ficaria passiva (71,9% preenchem já no minuto 0-1, em velas de volume
+> 2,2x a mediana, penetrando além do próprio nível do limit); **(2)** o
+> período de 90 dias testado está no percentil ~10-25 de CALMA entre todas
+> as janelas de 90d dos últimos 3 anos — números prováveis de serem um teto
+> otimista; **(3)** **bloqueio arquitetural real, não hipotético**:
+> `bitget_client.py` hoje proíbe (`raise ValueError`) anexar
+> stopLoss/takeProfit a uma ordem com `price` definido (limit) — isto não é
+> ajuste de parâmetro, é mudança de arquitetura, exigiria sonda ao vivo com
+> valor mínimo (mesma disciplina do `probe_bitget.py` de 20/08) ANTES de
+> qualquer código; **(4)** nenhum dos 3 casos de borda que o próprio plano
+> exige (preenchimento parcial, não-preenchimento, corrida entre fallback e
+> fill tardio) tem mecanismo do lado de ENTRADA hoje — os padrões análogos
+> (reler estado antes de agir, soma ponderada de fill fracionado) só
+> existem do lado de SAÍDA/trailing (bug #29, `fetch_last_close_fill`);
+> **(5)** mesmo se tudo se confirmasse, o ganho é modesto (dezenas de
+> USDT/ano no equity atual) e não cria edge — só reduz o custo de operar uma
+> família que a Fase 1a já mediu sem poder preditivo. A DIREÇÃO do efeito
+> (limit mais barato) é genuína e sobreviveu a todo teste de robustez
+> rodado — inclusive à correção de um bug real que a própria revisão achou
+> no meu script (supercontagem de 4,1x: contava cada candle de um regime
+> persistente como entrada nova, em vez de só a entrada real com o gate
+> "flat" — corrigido no achado, direção do efeito preservada e até
+> ligeiramente mais forte). Mesmo padrão "não promover" que este projeto já
+> viu 3 vezes antes (16/07, 22/07, 18/08) — a disciplina adversarial
+> funcionando como desenhada.
+>
+> Relatórios completos: `research/RELATORIO-2026-08-31-fase3b-ordem-limit.md`,
+> correção também aplicada em `research/PLANO-2026-08-30-melhorias-edge.md`
+> (Fase 3b marcada como investigada e não promovida, com o caminho de volta
+> se algum dia for retomada). Nenhuma mudança em `executor.py`/
+> `bitget_client.py` — isto foi só pesquisa/simulação, como o plano exige
+> antes de qualquer mudança de execução.
+
+> ## ✅ SESSÃO 31/08/2026 — Fase 2a/2b medida e revisada por painel adversarial: redução de risco de cauda é real, mas NÃO prova que os mecanismos testados sejam "inteligentes"
+>
+> Continuação direta da sessão anterior (harness de portfólio). Medido 2a
+> (`max_open_positions` 5→3) e 2b (sizing decrescente
+> `[1.0,0.75,0.5,0.25,0.25]`), candidatos ÚNICOS já fixados no plano ANTES de
+> medir. A/B com kill switch neutralizado mas com rastreio de "quando teria
+> disparado" (nova capacidade do harness — permite comparar frequência sem
+> um braço truncar a série antes do outro). Resultado bruto: 2a corta 1.040
+> trades (5.018→3.978), R médio melhora −0,0712→−0,0540, percentil-5 do
+> retorno diário melhora −2,20%→−1,72%, dias com drawdown diário≥3% caem de
+> 7 para 0; 2b mantém os mesmos 5.018 trades (R médio idêntico — ver abaixo
+> por quê), percentil-5 melhora pra −1,01%, também 0 dias de estouro.
+>
+> **Painel adversarial (Workflow, 6 lentes + 3 juízes independentes) — os 3
+> juízes deram o MESMO veredito, sem se ver: `promover_com_ressalvas`.** O
+> que sobrevive: a redução de risco de cauda não é artefato de 1 outlier
+> (os mesmos 7 dias de estouro desaparecem nos dois braços, espalhados em 5
+> episódios ao longo de 2,4 dos 2,97 anos do dataset) nem de autocorrelação
+> mal modelada (bootstrap em blocos de até 20 dias dá IC praticamente
+> idêntico ao i.i.d. — os retornos diários do portfólio são
+> indistinguíveis de ruído branco, Ljung-Box não rejeita). Dados-fonte
+> íntegros (0 furos/duplicatas nos 5 CSVs), sem look-ahead na escolha dos
+> candidatos (já estavam no texto do plano horas antes do harness existir).
+>
+> **O achado mais importante do painel, e o que muda a leitura de tudo**:
+> um CONTROLE TRIVIAL — `max_open_positions=5` (sem teto nenhum) com um
+> multiplicador CONSTANTE de tamanho calibrado só pra gastar a MESMA
+> exposição agregada média que os candidatos — reproduz a redução de risco
+> de cauda no critério EXATO que o plano usa pra decidir (percentil-5 +
+> dias de estouro): a diferença candidato-vs-controle é estatisticamente
+> indistinguível de zero nos dois casos (2a: 45,5% das reamostragens
+> positivas, IC90% cruza zero; 2b: 80,3%, também cruza zero). **Nem o teto
+> de posições nem a escada de sizing provaram ser mecanismos mais
+> inteligentes que simplesmente arriscar menos capital de forma
+> uniforme.** Isso também expõe que o critério do próprio plano ("R/trade
+> ~igual") é TAUTOLOGIA matemática pra 2b — com o mesmo conjunto de trades
+> (5.018=5.018), R=pnl/risco0 tem que ficar igual por construção, não é
+> confirmação empírica de nada.
+>
+> **2a é diferente**: muda de verdade QUAIS trades acontecem (corta 1.040)
+> e desloca R médio — efeito que nenhum corte trivial de tamanho pode
+> replicar algebricamente, aparecendo no retorno total (~9pp melhor que o
+> controle equivalente). Mas esse resíduo real (a) não aparece no critério
+> específico de decisão do plano; (b) está parcialmente confundido com
+> VIÉS DE ORDEM FIXA de símbolo (`PRODUCTION_SYMBOLS=[BTC,ETH,SOL,BNB,XRP]`
+> favorece os primeiros quando a capacidade aperta — participação de
+> BTC/ETH sobe de ~21%→26% cada, às custas de BNB/XRP, e BTC/ETH têm R
+> individual menos negativo neste dataset — nunca controlado); (c) está
+> numa fronteira frágil — `max_open=4` é um NO-OP total (os tetos de risco
+> agregado já cortam sozinhos antes de chegar lá), só a virada 4→3 morde, e
+> `max_open=2` reverte parte do ganho de R médio.
+>
+> **Nada disto é edge** — reforça, não contradiz, a Fase 1a (família
+> EMA20/50+RSI sem poder preditivo): é só gestão de risco de cauda numa
+> estratégia já sabida sem vantagem, e a forma honesta de descrever é "a
+> exposição menor ajuda, os mecanismos específicos ainda não provaram valer
+> a complexidade extra sobre um corte trivial".
+>
+> **Atualização, mesma sessão (pedido do Lucas: "roda 2a com ordem dos
+> símbolos embaralhada") — o controle deu um resultado LIMPO, mais decisivo
+> que o painel havia suspeitado.** `research/pesquisa_2a_ordem_embaralhada.py`
+> rodou as 120 permutações EXAUSTIVAS (5!) da ordem dos 5 símbolos, pareando
+> baseline (max_open=5) vs candidato (max_open=3) na MESMA ordem em cada
+> uma (a comparação pareada isola o efeito do parâmetro do efeito da ordem).
+> **Percentil-5 do retorno diário é ROBUSTO**: melhora em 100% das 120
+> ordens (média +0,37pp, nunca zero, nunca negativo — de +0,23pp a
+> +0,49pp) — confirma que o teto de posições concorrentes tem efeito
+> estrutural real de redução de cauda, independente de qual símbolo é
+> favorecido. **R médio NÃO é robusto — era quase inteiramente artefato de
+> ordem**: a diferença média através das 120 ordens é −0,0007 (essencialmente
+> zero), só 46,7% das ordens mostram qualquer melhora (pior que
+> cara-ou-coroa) — e a ordem de PRODUÇÃO (BTC,ETH,SOL,BNB,XRP), que deu a
+> melhora original de +0,0172, está no **percentil 99 de toda a
+> distribuição**: das 120 formas possíveis de ordenar os 5 símbolos, a
+> ordem real de produção é praticamente a MAIS SORTUDA para esse efeito
+> específico. Participação por símbolo através das 120 ordens ficou quase
+> uniforme (19-21% cada), confirmando que o viés medido originalmente vinha
+> mesmo da ordem fixa da lista, não de alguma assimetria real entre os
+> símbolos. **Conclusão final sobre 2a: o benefício genuíno é puramente
+> redução de risco de cauda — a mesma categoria de efeito que o controle
+> trivial do painel já tinha demonstrado — não uma vantagem extra de
+> "seleção inteligente de trade" como o número bruto original sugeria.**
+>
+> **Segunda atualização, mesma sessão (pedido do Lucas: "roda com risk_pct
+> global reduzido como terceiro candidato") — confirma o achado do painel
+> por uma via independente.** `research/pesquisa_terceiro_candidato_risk_pct.py`
+> testou um candidato ÚNICO fixado antes de rodar (0,25%, exatamente metade
+> do 0,5% de produção — via `sizing_schedule=[0.5]*5`, matematicamente
+> idêntico a mudar `risk_pct` global). **vs. 2b (escada): estatisticamente
+> INDISTINGUÍVEIS** (bootstrap +0,09pp, IC90% [−0,03;+0,19]pp, 89,3%
+> positivo — não passa no limiar de 90% do resto do estudo) — confirma, por
+> uma segunda via independente da lente "benchmark" do painel, que a escada
+> decrescente não entrega nada que um corte uniforme e constante de risco
+> não entregasse. **vs. 2a: o candidato 3 numericamente SUPERA** no
+> percentil-5 (−1,11% vs −1,72%, 100% do bootstrap a favor), mas a
+> comparação não é justa como está — os dois cortam exposição em graus
+> diferentes (2a vai a 42,7% de exposição média; o candidato 3, mais
+> agressivo, vai a 26,9%) — é "corte mais agressivo reduz mais a cauda",
+> não "candidato 3 é um mecanismo melhor". A comparação EXPOSIÇÃO-EQUALIZADA
+> que realmente isola isso já foi feita pelo painel (lente benchmark) e deu
+> o mesmo veredito: indistinguível de zero.
+>
+> **Terceira e quarta atualizações, mesma sessão (pedido do Lucas: "siga
+> para essas duas") — fecham as 4 pendências do painel.**
+>
+> (3) Critério de aceitação do plano CORRIGIDO —
+> `research/PLANO-2026-08-30-melhorias-edge.md` ganhou uma correção datada:
+> "R/trade ~igual" é tautológico (garantido por álgebra) pra mecanismos que
+> só multiplicam TAMANHO de forma uniforme (2b, o 3º candidato); pra
+> mecanismos que podem mudar QUAIS trades abrem (2a, futuro 2c), um único
+> ponto de medição não basta — precisa reportar sensibilidade a confounds
+> de configuração (mínimo: permutação de ordem/prioridade), e mesmo um
+> efeito robusto não é evidência de "edge preservado" isoladamente (a Fase
+> 1a já mediu ~0 edge na família). O gate da Fase 2 ganhou dois requisitos
+> novos: lente de controle trivial obrigatória + lente de sensibilidade a
+> confounds, pra mecanismos seletivos.
+>
+> (4) `max_aggregate_risk_pct` é o lever REAL, `max_open_positions` é
+> redundante hoje — `research/pesquisa_max_aggregate_risk_pct.py` varreu
+> `max_aggregate_risk_pct` em {2,0% (produção), 1,5%, 1,0%} com
+> `max_open_positions=5` fixo (não-binding). **`max_aggregate_risk_pct=1,5%`
+> produz resultado BYTE-IDÊNTICO a `max_open_positions=3`** (mesmos 3.978
+> trades, mesmo percentil-5 exato); `1,0%` idêntico a `max_open=2`.
+> Confirma algebricamente o achado da lente "robustez": com
+> `risk_pct=0,5%`, o teto de risco agregado (2,0%) já limita posições de
+> risco pleno a 4 ANTES de `max_open_positions` (5) entrar em jogo — zero
+> vetos por `max_open_positions` no baseline, 3.331 por
+> `max_aggregate_risk`. `max_total_exposure_mult` quase nunca morde (22
+> vetos) — não é o lever relevante. **Se uma decisão futura for "reduzir
+> posições concorrentes", o parâmetro certo a mudar é
+> `max_aggregate_risk_pct`, não `max_open_positions`** (que hoje é
+> majoritariamente um no-op — só reimplementa, de forma mais confusa e com
+> um degrau abrupto entre 4 e 3, o mesmo corte que `max_aggregate_risk_pct`
+> já faz sozinho).
+>
+> **As 4 pendências do painel estão fechadas.** Relatório completo
+> (atualizado 4x ao longo da sessão):
+> `research/RELATORIO-2026-08-31-fase2ab-portfolio.md`. Nenhuma mudança em
+> `engine.py`/`risk_manager.py`/`risk_config.yaml` em nenhum momento —
+> tudo isto é pesquisa; motor real intocado o dia inteiro.
+
+> ## ✅ SESSÃO 30-31/08/2026 — pré-requisito de portfólio da Fase 2 construído e revisado adversarialmente (achado real: faltava a guarda `breached` no piso de breakeven)
+>
+> Continuação direta da sessão de 30/08 (Fase 0/1a/1b/3a). Construído o
+> "pré-requisito de engenharia" que a Fase 2 (2a max_open_positions, 2b
+> sizing decrescente, 2c disjuntor de portfólio) exige: `research/harness_portfolio.py`,
+> um motor que simula os 5 símbolos de produção SIMULTANEAMENTE com estado de
+> portfólio compartilhado (equity marcada a mercado, contagem de posições,
+> nocional/risco agregados — reproduzindo `RiskManager.evaluate()`/
+> `_portfolio_state()`/`record_trade_close()` reais, não uma aproximação) e
+> cooldown de 3 níveis por símbolo — `harness.py`/`harness_perp.py` não
+> servem pra isso, cada um roda uma série isolada sem noção dos outros 4
+> símbolos. Validado com `research/selftest_harness_portfolio.py` (34 checks
+> sintéticos: paridade com `harness_perp.py` isolado a 1 símbolo + cenário
+> com resposta conhecida na mão pra cada mecanismo novo).
+>
+> **Revisão adversarial via Workflow (5 lentes + verificação cética, 23
+> agentes) achou 10 problemas reais, confirmados e corrigidos** — o mais
+> importante, achado por 2 lentes independentes: **faltava a guarda
+> `breached`** que `engine._update_perp_trailing_stop` tem ("nunca se tenta
+> armar um stop em cima ou além do mercado"). Isso importa MUITO mais pro
+> piso de breakeven que pro trailing comum, porque o piso é um salto
+> DESCONTÍNUO (o breakeven inteiro de uma vez) — "o candidato já ficou acima
+> do fechamento do próprio candle" é o caso NORMAL pro piso, não a exceção.
+> Sem a guarda, o harness fechava posições "de graça" cedo demais em cenários
+> onde produção teria mantido o stop antigo (mais largo). **Efeito prático
+> medido, rodando os 5 símbolos com os parâmetros reais do YAML**: 196→132
+> trades, win rate 41,8%→64,4%, R médio mais negativo (menos trades
+> "salvos" pelo piso prematuro, mais sobrevivem até um resultado real,
+> bom ou ruim) — retorno total agregado mudou pouco (−15,03%→−14,93%), mas a
+> DISTRIBUIÇÃO por trade mudou bastante. Exatamente o tipo de viés que
+> decidiria mal um parâmetro de 2a/2b/2c se não tivesse sido pego antes de
+> qualquer medição real.
+>
+> Outros achados corrigidos: veto `min_notional` era INVENTADO (não existe em
+> `RiskManager.evaluate()` — é aproximação de mínimo de ordem da exchange,
+> herdada sem revisão de `harness_perp.py`, que por sua vez herdou o mínimo
+> de spot da Bybit; renomeado pra `exchange_min_notional`, valor corrigido de
+> 10 pra 5 USDT, o mínimo real da Bitget); circuit breaker de funding
+> anômalo ausente (adicionado); relógio de dia/cooldown ancorado na ABERTURA
+> do candle em vez do FECHAMENTO (produção usa relógio de parede real —
+> corrigido, importa pro candle que cruza a meia-noite UTC); sem validação
+> de que os 5 símbolos compartilham o mesmo array de timestamps (adicionada
+> — proteção contra a MESMA classe de bug de dado com furo já documentada
+> neste projeto); dois mecanismos de produção real (`sizing_schedule` da
+> própria Fase 2b, e o clamp de `max_notional_pct_equity`, que já foi
+> ponto central de 2 bugs reais em produção) tinham ZERO cobertura de
+> teste — 3 testes novos adicionados (34 checks no total, de 26).
+>
+> Relatório completo: `research/RELATORIO-2026-08-31-harness-portfolio-revisao.md`.
+> Nenhuma mudança em `engine.py`/`risk_manager.py`/`risk_config.yaml` — tudo
+> aqui é infraestrutura de pesquisa; motor real ficou parado o tempo todo.
+> **Próximo passo natural**: usar o harness pra medir 2a (candidato único de
+> `max_open_positions`, ex. 3) e 2b (escada de sizing fixada antes de medir),
+> ambos exigindo o mesmo painel adversarial + walk-forward antes de virar
+> candidata à aprovação do Lucas.
+
+> ## ✅ SESSÃO 30/08/2026 — plano de melhorias pós-cluster, Fase 0 no ar, Fase 1a/1b/3a medidas (nenhuma edge nova, achado metodológico real)
+>
+> Depois de um dia real com um cluster de 6 stops correlacionados em 25min
+> que zerou boa parte do ganho do dia (PnL líquido estimado −12,78 USDT,
+> 33 trades), foi escrito `research/PLANO-2026-08-30-melhorias-edge.md` — um
+> plano de 5 fases (0: instrumentação: 1: pesquisa pura; 2: portfólio/
+> correlação; 3: eficiência de custo; 4: gate de decisão com o Lucas), gerado
+> a partir de um painel adversarial de 14 hipóteses (18 agentes) + uma 2ª
+> rodada de crítica adversarial (conformidade com as regras do projeto +
+> sequenciamento) que já achou e corrigiu 8 furos no rascunho original antes
+> de qualquer código. Regras que o plano nunca pode violar (resumo): nenhuma
+> mudança de risco/YAML sem aprovação explícita do Lucas com o número
+> específico; nenhuma mudança de risco/execução sem walk-forward antes;
+> resultado promissor isolado sempre exige o mesmo painel adversarial já
+> usado 3x no projeto; suíte nunca roda com o motor vivo; mudança em
+> `engine.py`/`risk_manager.py` só vale no próximo `engine_start`, e religar
+> `--live` é sempre decisão separada do Lucas; todo campo novo de estado
+> precisa de teste cobrindo TODOS os caminhos que o gravam (lição do bug
+> #51); `research/data_3/` está queimado para SELEÇÃO de parâmetro, mas
+> pode medir uma regra FIXA.
+>
+> **Fase 0 (commit `8a8fe6c`) já está no ar**: `trade_closed` passou a
+> gravar fee real (via `fetch_my_trades`), PnL líquido, `mfe_r` (rotulado
+> explicitamente como amostrado por ciclo de ~60s, nunca MFE de tick real) e
+> `fill_slippage_pct` (nulo quando o preço de saída é aproximado). Ainda sem
+> nenhum trade real exercitando os campos novos (motor rodou só ~2min desde
+> o deploy) — validar no próximo fechamento real.
+>
+> **Fase 3a (medição, sem código): taxa maker/taker real da conta, medida
+> contra o endpoint nativo UTA** (`privateUtaGetV3AccountFeeRate` — o
+> endpoint clássico do ccxt, `fetch_trading_fee`, dá 40085 nesta conta, mesma
+> classe de bloqueio já documentada para outras rotas clássicas).
+> **Maker 0,02% / taker 0,06%**, idêntico nos 5 símbolos de produção — maker
+> é 3x mais barato. Dá substância real ao caso de negócio da Fase 3b (ordem
+> limit de entrada), que segue exigindo o gate completo da Fase 4 antes de
+> qualquer código de execução mudar.
+>
+> **Fase 1a (poder preditivo puro do sinal, sem simular stop/TP/trailing) —
+> veredito NULL, e um achado metodológico que generaliza.** Medido IC
+> (correlação sinal×retorno futuro) + hit-rate + retorno líquido de fee, em
+> `research/data_3/` (8 símbolos, 1h/4h, ~3 anos, redownload desta sessão —
+> mesma janela já queimada, mas medição de regra FIXA é permitida pelo
+> plano). Dois nulos de permutação: shuffle i.i.d. (ingênuo) e SHIFT
+> CIRCULAR (preserva a autocorrelação do próprio sinal, testa só o
+> alinhamento no tempo com o preço). **A diferença entre os dois É o
+> achado**: o nulo ingênuo dava `p≈0,0000` em várias combinações de 1h/24
+> barras — pareceria forte evidência de edge — mas sob o shift circular
+> essas mesmas combinações caem para `p` entre 0,21 e 0,83. Um sinal
+> autocorrelacionado (qualquer sinal de tendência é) sempre vai parecer
+> "significativo" contra um shuffle i.i.d., porque o shuffle destrói a
+> persistência que o próprio sinal tem por construção — não é evidência de
+> TIMING genuíno. Com o nulo certo: IC mediano entre −0,004 e 0,025 em toda
+> combinação de timeframe×horizonte; fração de símbolos com p<0,05 é 0% em
+> 7 das 8 combinações (a 8ª, 12,5% = 1/8, é o esperado por acaso puro com 64
+> testes); retorno médio por sinal líquido da fee real (0,12% ida+volta) é
+> negativo em quase toda combinação. **Confirma, por uma via estruturalmente
+> diferente de qualquer pesquisa anterior (sem simular execução nenhuma),
+> o mesmo veredito de sempre: a família EMA20/50+RSI não tem edge
+> detectável.** Não atinge a barra de "resultado promissor" que dispararia
+> o painel adversarial completo da Fase 1 — null result limpo.
+>
+> **Fase 1b (formalização de "cluster" na trilha real) — achado real, amostra
+> pequena.** 133 `trade_closed` reais de mainnet (28/07→31/08), 122 com
+> `reason=stop_loss`, pareados com o `order_executed` correspondente (mesma
+> técnica de 18/08) pra calcular R. **Achado zero, antes de cluster: só 14
+> dos 122 têm R genuinamente negativo** — o piso de breakeven (25/08) já
+> filtra o resto pra ~0, confirmado agora com dinheiro real. Sensibilidade
+> reportada como TABELA (N=2-4 símbolos × janela 5-60min), não um número
+> escolhido (regra 8/lição do achado #7). Teste de permutação (timing real
+> fixo, embaralha qual trade carrega qual R): em quase toda combinação
+> testada, **p<0,05** — os prejuízos grandes se concentram nos momentos de
+> cluster mais do que o acaso explicaria (ex.: N=3/30min, observado 83,2%,
+> p=0,0015). Reencontrou de forma independente o episódio que motivou o
+> plano (30/08 23:18 UTC, 5 símbolos, 22,3min, R=−4,97). **Ressalva que pesa
+> mais que o resultado**: N=14 negativos é pouco — um ou dois episódios a
+> mais/a menos mudam as frações de forma visível. Dá suporte real (não só
+> intuição) à motivação da Fase 2c, mas não é o número final do disjuntor.
+>
+> Scripts novos, tracked em git: `research/pesquisa_1a_poder_preditivo.py`,
+> `research/pesquisa_1b_clusters_real.py`. Relatório completo:
+> `research/RELATORIO-2026-08-30-fase1-pesquisa-pura.md`. Nada mudou em
+> `engine.py`/`risk_manager.py`/`risk_config.yaml` nesta sessão — tudo aqui
+> é medição, motor ficou parado o tempo todo (último `engine_stop` antes de
+> começar, `reason: manual`).
+>
+> **Pendente, próximo passo natural**: pré-requisito de harness de
+> portfólio da Fase 2 (simular os 5 símbolos simultaneamente com estado
+> compartilhado + cooldown de 3 níveis ativo dentro do mesmo harness) — sem
+> isso, 2a/2b/2c não podem ser medidos corretamente. 1c segue bloqueada por
+> dataset fresco, de propósito.
+
 > ## ✅ SESSÃO 25/08/2026 (noite) — piso de breakeven no trailing, cooldown só em prejuízo, e o bug que mantinha o cooldown desarmado desde sempre
 >
 > Três mudanças no MOTOR (risco/execução), todas com o motor parado, todas

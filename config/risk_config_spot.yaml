@@ -1,0 +1,119 @@
+# =============================================================
+# Configuração de RISCO — motor SPOT (instância separada do motor perp).
+# Estes limites são NÃO-NEGOCIÁVEIS em runtime. O motor de decisão
+# (e futuramente o LLM) não pode reescrevê-los. Mudança aqui é manual.
+#
+# Criado na Fase 3 do plano de motores paralelos (09/2026), depois de duas
+# validações ao vivo contra a API real da Bitget: (1) bracket nativo
+# (stopLoss/takeProfit anexado à entrada) funciona em SPOT sob UTA, igual
+# perp — probe_bitget_spot.py --open, compra real de BTC/USDT confirmada
+# por releitura; (2) isolamento de capital via SUB-CONTA funciona de
+# verdade — sub-conta criada, upgradada pra UTA, com API key própria
+# (BITGET_SPOT_API_* no .env), transferência real confirmou equity
+# separada da conta master (a mesma que o kill switch e o RiskManager do
+# motor perp usam).
+#
+# Este arquivo é lido via `--config config/risk_config_spot.yaml
+# --credentials-prefix BITGET_SPOT_API` — NUNCA pelo processo do motor
+# perp (config/risk_config.yaml), que continua intocado.
+# =============================================================
+
+market:
+  type: "spot"
+
+account:
+  # Capital de referência para sizing (em USDT). Herdado do perp como ponto
+  # de partida — ajustar com o Lucas se o motor spot tiver capital próprio
+  # diferente na sub-conta.
+  base_capital_usdt: 1000.0
+
+per_trade:
+  # % do capital arriscado por trade (distância até o stop define o size).
+  # Herdado do perp — mesmo raciocínio de sizing por risco fixo se aplica.
+  risk_pct: 0.5
+  require_stop_loss: true
+  # Sem efeito em spot (RiskManager força leverage=1 — à vista não tem
+  # alavancagem, risk_manager.py:361-362). Mantido só por completude do YAML.
+  max_leverage: 2
+  # Teto de capital por trade individual, em % do equity. Herdado do perp.
+  max_notional_pct_equity: 50.0
+
+portfolio:
+  # Nº máximo de posições abertas simultâneas. 4 símbolos configurados
+  # abaixo — sem short em spot (vetado por RiskManager), cada símbolo só
+  # pode estar "long" ou "flat", então 4 já cobre o universo inteiro.
+  max_open_positions: 4
+  # Exposição nocional máxima como múltiplo do capital base. Em spot,
+  # RiskManager já clampa isto a no máximo 1.0x (sem margem, não dá pra
+  # comprar mais que o caixa — risk_manager.py:349-353); o valor abaixo só
+  # importa se for MENOR que 1.0.
+  max_total_exposure_mult: 2.0
+  # Risco agregado máximo em aberto (soma do risco de todas as posições).
+  # Herdado do valor já validado no motor perp (baixado de 2.0 pra 1.5 em
+  # 31/08/2026 — ver config/risk_config.yaml pro histórico completo da
+  # medição). Mesmo raciocínio de gestão de risco de cauda se aplica aqui.
+  max_aggregate_risk_pct: 1.5
+
+drawdown:
+  # Perda diária máxima (%) antes do KILL SWITCH disparar. Este kill switch
+  # é LOCAL a esta instância (lê a equity da SUB-CONTA, isolada da master)
+  # — não interage com o kill switch do motor perp.
+  max_daily_drawdown_pct: 3.0
+  max_total_drawdown_pct: 15.0
+
+cooldown:
+  # Mesma lógica do motor perp: cada stop já pausa o símbolo, escalando em
+  # 3 níveis por dia (UTC).
+  consecutive_stops_trigger: 1
+  cooldown_minutes_first: 30
+  cooldown_minutes_escalated: 60
+  cooldown_minutes_max: 1440
+
+circuit_breakers:
+  max_abs_funding_rate: 0.003
+  max_abs_funding_rate_testnet: 0.01
+  max_data_staleness_sec: 60
+  max_slippage_pct: 0.5
+
+decision:
+  strategy: "deterministic"
+  deterministic:
+    # Mesma estratégia (EMA20/50+RSI) e mesmos mecanismos de saída do motor
+    # perp — reaproveitados via a generalização da Fase 3
+    # (_check_perp_exits/_handle_perp_position_closed/_update_perp_trailing_stop
+    # agora servem os dois mercados). Nenhuma edge comprovada nesta família
+    # (ver CLAUDE.md, Fase 1a de pesquisa) — isto é validação de mecânica de
+    # execução em spot, não uma aposta em resultado.
+    trailing: true
+    breakeven_after_fees: true
+    breakeven_arm_r: 0.0
+    # Taxa TAKER da Bitget por perna, em %. Usada só pra calcular o piso de
+    # breakeven — vale conferir se a taxa spot da Bitget é igual à de perp
+    # (0.06%, medida em 20/08/2026) antes de confiar neste número por muito
+    # tempo; não foi remedida especificamente para spot ainda.
+    taker_fee_pct: 0.06
+    breakeven_margin_pct: 0.05
+  llm:
+    model: "claude-sonnet-5"
+    temperature: 0.2
+    min_conviction: 0.6
+
+trading:
+  symbols:
+    # Decisão do Lucas (Fase 3, 09/2026): BTC/ETH/SOL/BNB. XRP fora —
+    # mesma ressalva de precisão/mínimo já documentada no YAML do perp,
+    # sem necessidade de repetir o risco num motor novo.
+    - "BTC/USDT:USDT"
+    - "ETH/USDT:USDT"
+    - "SOL/USDT:USDT"
+    - "BNB/USDT:USDT"
+  profiles:
+    daytrade:
+      timeframe: "15m"
+      # Desligado — mesma razão do motor perp (fee/R inviável em 15m,
+      # ver CLAUDE.md). Nunca medido especificamente pra spot; manter
+      # desligado até haver evidência nova.
+      enabled: false
+    swing:
+      timeframe: "4h"
+      enabled: true

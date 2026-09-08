@@ -56,11 +56,18 @@ def main() -> None:
                          help="Repassado a main.py — desativa DRY_RUN")
     parser.add_argument("--interval", type=int, default=60,
                          help="Repassado a main.py — segundos entre ciclos")
+    parser.add_argument("--config", default=None,
+                         help="Repassado a main.py — caminho alternativo pro risk_config.yaml")
+    parser.add_argument("--credentials-prefix", default="BITGET_MAINNET_API",
+                         help="Repassado a main.py — prefixo das env vars de credencial")
     args = parser.parse_args()
 
-    child_args = [sys.executable, str(ROOT / "main.py"), "--interval", str(args.interval)]
+    child_args = [sys.executable, str(ROOT / "main.py"), "--interval", str(args.interval),
+                  "--credentials-prefix", args.credentials_prefix]
     if args.live:
         child_args.append("--live")
+    if args.config:
+        child_args += ["--config", args.config]
 
     policy = RestartPolicy(max_restarts=MAX_RESTARTS, window_sec=WINDOW_SEC)
     attempt = 0

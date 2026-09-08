@@ -222,16 +222,16 @@ def _write_control_signal(action: str, reason: str, symbol: str | None = None) -
     reiniciado em mainnet (ou vice-versa), sem nenhum registro de para qual
     ambiente o pedido era. O engine confere este campo antes de agir
     (_apply_control_signal)."""
-    from pathlib import Path
     from datetime import datetime, timezone
-    ctrl_dir = Path(__file__).resolve().parent / "state"
-    ctrl_dir.mkdir(exist_ok=True)
+
+    from src.supervision.control_state import STATE_PATH as ctrl
+    ctrl.parent.mkdir(parents=True, exist_ok=True)
     payload = {"action": action, "reason": reason,
                "environment": get_environment(),
                "ts": datetime.now(timezone.utc).isoformat()}
     if symbol is not None:
         payload["symbol"] = symbol
-    with open(ctrl_dir / "control.json", "w", encoding="utf-8") as fh:
+    with open(ctrl, "w", encoding="utf-8") as fh:
         json.dump(payload, fh)
 
 

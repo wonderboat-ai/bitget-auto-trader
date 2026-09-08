@@ -94,11 +94,59 @@ portfolio:
   # junto — continua sendo o teto agregado real de exposição.
   max_total_exposure_mult: 2.0
   # Risco agregado máximo em aberto (soma do risco de todas as posições).
-  # NÃO elevado junto, de propósito: com risk_pct 0.5%/trade, 2.0% de teto
-  # aqui já limita a ~4 posições de risco pleno simultâneas, mesmo com
-  # max_open_positions em 5 — este é o freio real contra 5 posições cheias
-  # ao mesmo tempo, não o nº de posições em si.
-  max_aggregate_risk_pct: 2.0
+  # BAIXADO de 2.0 para 1.5 em 31/08/2026, decisão explícita do Lucas com o
+  # valor específico, depois da Fase 2 do plano de melhorias
+  # (research/PLANO-2026-08-30-melhorias-edge.md) — ver
+  # research/RELATORIO-2026-08-31-fase2ab-portfolio.md pro relato completo.
+  #
+  # MEDIDO (harness de portfólio novo, research/harness_portfolio.py, 5
+  # símbolos de produção simultâneos, ~3 anos, kill switch neutralizado mas
+  # rastreado): baixar este teto de 2,0% pra 1,5% reduz risco de cauda de
+  # forma REAL e ROBUSTA — percentil-5 do retorno diário melhora de
+  # -2,20% pra -1,72%, dias com drawdown diário ≥3% caem de 7 pra 0 (em
+  # 1.086 dias). Robustez confirmada contra 3 ataques adversariais
+  # independentes: não é 1 outlier isolado (os mesmos 7 dias desaparecem em
+  # todos os candidatos testados, espalhados em 5 episódios ao longo de
+  # 2,4 anos); não é autocorrelação/bootstrap mal aplicado (bootstrap em
+  # blocos de até 20 dias dá resultado quase idêntico ao i.i.d.); e —
+  # confirmado com as 120 permutações EXAUSTIVAS da ordem dos 5 símbolos —
+  # não depende de qual símbolo é "favorecido": o percentil-5 melhora em
+  # 100% das 120 ordens possíveis.
+  #
+  # ESTE é o parâmetro certo pra "reduzir posições concorrentes de risco
+  # pleno" — NÃO `max_open_positions`. Medido: com risk_pct=0.5%, este teto
+  # em 1,5% produz resultado BYTE-IDÊNTICO a ter testado
+  # `max_open_positions=3` (mesmos 3.978 trades, mesmo percentil-5 exato) —
+  # os dois eram o MESMO mecanismo por baixo. `max_open_positions=5` (acima)
+  # já era, e continua sendo, majoritariamente um NO-OP nesta configuração:
+  # este teto de risco agregado é quem realmente limita posições
+  # simultâneas (zero vetos por `max_open_positions` medidos, 3.331 por
+  # `max_aggregate_risk` no baseline de 2,0%) — baixar `max_open_positions`
+  # pra 4 não muda NADA (confirmado byte a byte), só a partir de 3 ele
+  # reimplementa, de forma mais confusa, o mesmo corte que este parâmetro
+  # já fazia sozinho.
+  #
+  # RESSALVA QUE PESA MAIS QUE O NÚMERO: isto NÃO é edge. A Fase 1a do
+  # mesmo plano já mediu, por via independente (poder preditivo puro do
+  # sinal, sem simular execução nenhuma), que a família EMA20/50+RSI não
+  # tem vantagem preditiva detectável — isto é gestão de risco de cauda
+  # numa estratégia já sabida sem vantagem, não uma estratégia melhor. Um
+  # painel adversarial (6 lentes + 3 juízes independentes) achou que um
+  # CONTROLE TRIVIAL (só reduzir exposição de forma uniforme, sem nenhuma
+  # lógica de portfólio) empata estatisticamente com os mecanismos mais
+  # sofisticados testados (teto de posições, escada de sizing) no critério
+  # de decisão — ou seja, o benefício vem de "arriscar menos", não de um
+  # mecanismo inteligente específico. A melhora de R/trade que a medição
+  # original de `max_open_positions=3` mostrava (que parecia um efeito
+  # "extra" de seleção de trade) NÃO sobreviveu ao controle de ordem: média
+  # de -0,0007 (essencialmente zero) através das 120 permutações — a
+  # medição original só parecia boa porque a ordem de produção
+  # (BTC,ETH,SOL,BNB,XRP) calhou de ser a mais sortuda das 120 possíveis
+  # (percentil 99). Só o percentil-5/drawdown de cauda é o efeito real.
+  #
+  # Para DESLIGAR (voltar ao valor anterior): 2.0 aqui. Nada mais precisa
+  # mudar — `max_open_positions` continua em 5, redundante mas inofensivo.
+  max_aggregate_risk_pct: 1.5
 
 drawdown:
   # Perda diária máxima (%) antes do KILL SWITCH disparar.
